@@ -67,6 +67,8 @@ class FakeGatewayServer(threading.Thread):
         self.responder = responder
         self.requests: list[dict] = []
         self.error: BaseException | None = None
+        self.frame_count = 0
+        self._chunks: dict[int, dict[int, bytes]] = {}
 
     def run(self):
         try:
@@ -90,11 +92,21 @@ class FakeGatewayServer(threading.Thread):
             self.error = exc
 
     def _handle(self, noise, data):
+        self.frame_count += 1
         plain = bytes(noise.decrypt(data))
         ntf = NoiseTransportFrame()
         ntf.ParseFromString(plain)
+        payload = bytes(ntf.payload)
+        total = int(ntf.total_chunks or 1)
+        if total > 1:
+            parts = self._chunks.setdefault(int(ntf.chunk_id), {})
+            parts[int(ntf.chunk_index)] = payload
+            if not all(i in parts for i in range(total)):
+                return
+            self._chunks.pop(int(ntf.chunk_id), None)
+            payload = b"".join(parts[i] for i in range(total))
         req = ServiceRequest()
-        req.ParseFromString(bytes(ntf.payload))
+        req.ParseFromString(payload)
         sf = ServiceFrame()
         sf.ParseFromString(bytes(req.payload))
         r = sf.request
@@ -189,6 +201,20 @@ def test_post_body_is_json():
         assert json.loads(server.requests[0]["body"])["items"][0]["text"] == "hi"
     finally:
         gw.close()
+
+
+def test_large_request_is_split_into_noise_chunks():
+    big = "x" * 200_000
+    server = FakeGatewayServer()
+    gw, server = make_gateway(server)
+    try:
+        gw.request("chat.stream", body={"items": [{"type": "text", "text": big}]})
+        assert server.frame_count > 1
+        sent = json.loads(server.requests[0]["body"])
+        assert sent["items"][0]["text"] == big
+    finally:
+        gw.close()
+    assert server.error is None
 
 
 def test_stream_id_increments():

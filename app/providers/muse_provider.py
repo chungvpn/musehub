@@ -327,6 +327,11 @@ class MuseProvider(BaseProvider):
             mime = att.get("mime") or (mimetypes.guess_type(name)[0]
                                        or "application/octet-stream")
             kind = att.get("kind") or "file"
+            # fs.write itself is fine, but a >15 MB JSON body would exceed the
+            # Noise frame budget (256 chunks); keep workspace uploads modest.
+            if len(data) > 10 * 1024 * 1024:
+                notes.append(f"（{name} 超過 10 MB，未上傳到 Muse VM，請改用其他模型）")
+                continue
             if kind == "image" and len(data) <= 3_500_000:
                 items.append({"type": "image", "mime_type": mime,
                               "data_base64": base64.b64encode(data).decode("ascii"),

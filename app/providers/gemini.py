@@ -13,7 +13,7 @@ from .textutil import error_message_from_body, friendly_http_error
 
 DEFAULT_BASE = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_MODEL = "gemini-2.5-flash"
-MAX_INLINE_BYTES = 15 * 1024 * 1024
+MAX_INLINE_BYTES = 10 * 1024 * 1024
 TEXT_MIMES = ("text/", "application/json", "text/markdown")
 
 

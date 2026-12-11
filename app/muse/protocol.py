@@ -334,11 +334,21 @@ class Gateway:
     # -- framing -----------------------------------------------------------
     def _send_envelope(self, service_id: int, frame_bytes: bytes) -> None:
         outer = ServiceRequest(service=service_id, payload=frame_bytes)
+        payload = outer.SerializeToString()
+        # One Noise message is at most 65535 bytes; a chat.stream body carrying
+        # an inline base64 image is far larger, so split it the same way the
+        # web client does (NoiseTransportFrame total_chunks/index).
+        chunk_size = 60_000
+        total = max(1, (len(payload) + chunk_size - 1) // chunk_size)
+        if total > 256:
+            raise MuseError("附件太大，超過 Muse 通道可傳送的單次上限。")
         chunk_id = struct.unpack("<q", os.urandom(8))[0]
-        fr = NoiseTransportFrame(chunk_id=chunk_id, chunk_index=0, total_chunks=1,
-                                 payload=outer.SerializeToString())
         with self._send_lock:
-            self.ws.send_bytes(bytes(self.noise.encrypt(fr.SerializeToString())))
+            for index in range(total):
+                part = payload[index * chunk_size:(index + 1) * chunk_size]
+                fr = NoiseTransportFrame(chunk_id=chunk_id, chunk_index=index,
+                                         total_chunks=total, payload=part)
+                self.ws.send_bytes(bytes(self.noise.encrypt(fr.SerializeToString())))
 
     def _read_frame(self, deadline: float | None = None) -> ServiceFrame:
         with self._recv_lock:
