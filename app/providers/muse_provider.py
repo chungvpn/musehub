@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import mimetypes
 import re
 import time
@@ -24,11 +25,60 @@ from ..muse.errors import (
     MuseError,
     MuseGatewayError,
     MuseTimeoutError,
+    MuseTransportError,
     MuseUnavailableError,
 )
 from .base import BaseProvider, ProviderError, ReplyContext
 
-IDLE_CLOSE_SECONDS = 900
+log = logging.getLogger("musehub.muse")
+
+# Reuse a tunnel for a few minutes at most. A long-lived value (900 s) left
+# stale tunnels in place; any request on a socket the VM had already reset then
+# failed at WS_SEND. 200 s bounds that window without reconnecting on every
+# turn of a conversation.
+IDLE_CLOSE_SECONDS = 200
+
+# Requests that can be repeated after the tunnel died *during the response*
+# without duplicating a side effect (the VM may already have processed them).
+_REPEATABLE = frozenset({"session.rename", "chat.mark_seen", "chat.cancel",
+                         "fs.write", "fs.stat", "fs.rename"})
+
+_DESCRIPTIONS = {
+    "chat.history": "讀取 Muse 對話",
+    "chat.stream": "送出訊息到 Muse",
+    "chat.cancel": "取消 Muse 回覆",
+    "session.start": "建立 Muse 對話",
+    "session.rename": "改名 Muse 對話",
+    "media.raw": "下載 Muse 檔案",
+    "fs.write": "上傳檔案到 Muse",
+}
+
+_DISCONNECT_HINTS = ("ws_send", "ws_recv", "connection reset", "broken pipe",
+                     "connection aborted", "websocket is closed",
+                     "websocketclosed", "connection closed", "session closed")
+
+
+def _describe(method: str) -> str:
+    return _DESCRIPTIONS.get(method, f"呼叫 {method}")
+
+
+def _repeatable(method: str) -> bool:
+    """True when re-sending the request cannot duplicate a side effect."""
+    route = protocol.ROUTES.get(method) or {}
+    return route.get("http") == "GET" or method in _REPEATABLE
+
+
+def _looks_like_disconnect(exc: BaseException) -> bool:
+    """A raw curl/WebSocket failure that means the tunnel is gone."""
+    if type(exc).__module__.split(".")[0] == "curl_cffi":
+        return True
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(hint in text for hint in _DISCONNECT_HINTS)
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return "timeout" in text or "timed out" in text
 
 
 class MuseAccount:
@@ -61,53 +111,94 @@ class MuseAccount:
 
     async def call(self, method: str, *, timeout: float | None = None, **kw):
         async with self._lock:
+            return await self._run(
+                _describe(method),
+                lambda gw: gw.call_json(method, timeout=timeout, **kw),
+                budget=(timeout or 40) + 5,
+                repeatable=_repeatable(method))
+
+    async def send(self, body: dict) -> None:
+        async with self._lock:
+            # _open only writes the request; it never reads a reply, so an
+            # interrupted send means the VM did not get the message. A fresh
+            # tunnel may re-send it safely.
+            await self._run(
+                _describe("chat.stream"),
+                lambda gw: gw._open("chat.stream", body=body),
+                budget=30)
+
+    async def download(self, ref, *, timeout: float = 300.0) -> bytes:
+        """Fetch a workspace file through the Noise tunnel (not plain TLS)."""
+        async with self._lock:
+            return await self._run(
+                _describe("media.raw"),
+                lambda gw: gw.download_file(ref, timeout=timeout),
+                budget=timeout + 10,
+                repeatable=True)
+
+    async def _run(self, what: str, fn, *, budget: float, repeatable: bool = False):
+        """Run one tunnel operation, rebuilding a dropped tunnel once.
+
+        Muse's gateway resets an account's WebSocket from time to time, even
+        in the middle of an active conversation (v1.3.1 reported this as
+        ``回覆失敗（CurlError）: Failed to WS_SEND, curl: (55)``). The old code
+        only knew about MuseError subclasses, so a CurlError escaped, the dead
+        tunnel stayed cached and *every* later turn of that account failed on
+        the same socket until something else rebuilt it. Here the tunnel is
+        dropped and one retry runs on a fresh connection.
+
+        A retry is safe when the failure happened while sending (nothing of the
+        request reached the VM) or when the method may be repeated. A failure
+        while reading a non-repeatable request (``session.start``) is reported
+        instead, so a message is never posted twice.
+        """
+        for attempt in (1, 2):
             gw = await self._connect()
             try:
-                return await asyncio.wait_for(
-                    asyncio.to_thread(gw.call_json, method, timeout=timeout, **kw),
-                    timeout=(timeout or 40) + 5)
-            except (MuseUnavailableError, MuseTimeoutError):
-                await self._drop()
-                raise
+                return await asyncio.wait_for(asyncio.to_thread(fn, gw), timeout=budget)
             except asyncio.TimeoutError:
                 # The worker thread is still inside the tunnel; drop it so the
                 # next request starts on a fresh socket instead of racing the
                 # abandoned reader for the same frames.
                 await self._drop()
-                raise MuseTimeoutError(f"{method} 等待 Muse 回應逾時。") from None
+                raise MuseTimeoutError(f"{what}等待 Muse 回應逾時。") from None
+            except MuseTransportError as exc:
+                await self._drop()
+                if attempt == 1 and (exc.stage == "send" or repeatable):
+                    log.warning("muse tunnel dropped: bot=%s what=%s stage=%s -> reconnect",
+                                self.bot.get("id"), what, exc.stage)
+                    continue
+                raise MuseUnavailableError(
+                    f"與 Muse 的連線中斷（{what}），已自動重新連線但仍失敗，請再送出一次。") from None
+            except (MuseUnavailableError, MuseTimeoutError):
+                await self._drop()
+                raise
             except MuseGatewayError as exc:
-                # A protocol-level error (-1) or 401 poisons the socket; a 404
-                # (missing session) is about one request, keep the tunnel.
-                if exc.gateway_status < 0 or exc.gateway_status == 401:
+                # The VM answers 502/503/504 while it restarts or is overloaded;
+                # one more try a moment later usually goes through and keeps a
+                # group discussion from losing a turn.
+                if exc.gateway_status in (502, 503, 504) and attempt == 1 and repeatable:
+                    log.warning("muse VM busy: bot=%s what=%s status=%s -> retry",
+                                self.bot.get("id"), what, exc.gateway_status)
+                    await asyncio.sleep(1.5)
+                    continue
+                # A protocol-level error (-1) or 401/403 poisons the socket; a
+                # 404 (missing session) is about one request, keep the tunnel.
+                if exc.gateway_status < 0 or exc.gateway_status in (401, 403):
                     await self._drop()
                 raise
-
-    async def send(self, body: dict) -> None:
-        async with self._lock:
-            gw = await self._connect()
-            try:
-                await asyncio.wait_for(
-                    asyncio.to_thread(gw._open, "chat.stream", body=body), 30)
-            except asyncio.TimeoutError:
+            except Exception as exc:  # safety net: a raw curl error must not reach the UI
+                if not _looks_like_disconnect(exc):
+                    raise
                 await self._drop()
-                raise MuseTimeoutError("送出訊息到 Muse 逾時。") from None
-            except (MuseUnavailableError, MuseTimeoutError):
-                await self._drop()
-                raise
-
-    async def download(self, ref, *, timeout: float = 300.0) -> bytes:
-        """Fetch a workspace file through the Noise tunnel (not plain TLS)."""
-        async with self._lock:
-            gw = await self._connect()
-            try:
-                return await asyncio.wait_for(
-                    asyncio.to_thread(gw.download_file, ref, timeout=timeout), timeout + 10)
-            except asyncio.TimeoutError:
-                await self._drop()
-                raise MuseTimeoutError("下載 Muse 產出的檔案逾時。") from None
-            except (MuseUnavailableError, MuseTimeoutError):
-                await self._drop()
-                raise
+                if _is_timeout(exc):
+                    raise MuseTimeoutError(f"{what}等待 Muse 回應逾時。") from None
+                if attempt == 1:
+                    log.warning("muse socket error: bot=%s what=%s err=%s -> reconnect",
+                                self.bot.get("id"), what, type(exc).__name__)
+                    continue
+                raise MuseUnavailableError(
+                    f"與 Muse 的連線中斷（{what}），已自動重新連線但仍失敗，請再送出一次。") from None
 
     async def write_file(self, path: str, data: bytes) -> dict:
         """Write bytes into the account's VM workspace via POST /fs/write."""

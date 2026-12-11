@@ -527,3 +527,176 @@ async def test_wait_for_timeout_drops_the_tunnel(settings, monkeypatch):
         await acct.call("chat.history", timeout=-4.9)  # wait_for budget 0.1 s
     assert acct.gw is None, "逾時後要丟掉通道，避免舊執行緒搶走新請求的回應"
     assert not acct._lock.locked()
+
+
+# -- a WebSocket the VM reset mid-conversation (v1.3.2) ---------------------
+class _DeadGateway(_StubGateway):
+    """A cached tunnel whose socket the VM has already reset."""
+
+    def __init__(self, cookies, *, vm_id=None, fail_on=("chat.history",),
+                 exc=None, stage="send"):
+        super().__init__(cookies, vm_id=vm_id)
+        self.fail_on = set(fail_on)
+        self.exc = exc
+        self.stage = stage
+        self.attempts = 0
+
+    def _fail(self):
+        self.attempts += 1
+        if self.exc is not None:
+            raise self.exc
+        from curl_cffi.requests.exceptions import CurlError
+        raise CurlError("Failed to WS_SEND, curl: (55) Send failure: "
+                        "Connection reset by peer.")
+
+    def call_json(self, method, **kw):
+        if method in self.fail_on:
+            self._fail()
+        return super().call_json(method, **kw)
+
+    def _open(self, method, **kw):
+        if method in self.fail_on:
+            self._fail()
+        return super()._open(method, **kw)
+
+
+def _scripted_connect(monkeypatch, *, always_dead=False, **dead_kwargs):
+    """First Gateway() is dead; after that a healthy one (or always dead)."""
+    _StubGateway.made = []
+
+    def factory(cookies, *, vm_id=None):
+        if always_dead or not _StubGateway.made:
+            return _DeadGateway(cookies, vm_id=vm_id, **dead_kwargs)
+        return _StubGateway(cookies, vm_id=vm_id)
+
+    monkeypatch.setattr(protocol, "Gateway", factory)
+    return _StubGateway.made
+
+
+@pytest.mark.asyncio
+async def test_ws_send_reset_rebuilds_the_tunnel_for_history(settings, monkeypatch):
+    """The 19:19 failure: WS_SEND on a reset socket during chat.history.
+
+    v1.3.1 let the CurlError escape, kept the dead tunnel and every later turn
+    of that account failed on the same socket.
+    """
+    made = _scripted_connect(monkeypatch)
+    acct = MuseAccount({"id": "b5", "vm_id": "vm-1"}, settings)
+    acct.cookies = "hatch_sess=abc"
+
+    result = await asyncio.wait_for(acct.call("chat.history", timeout=5), timeout=5)
+
+    assert result == {"chat_events": []}
+    dead, live = made[0], made[1]
+    assert dead.attempts == 1 and dead.closed, "斷線的舊通道要關掉"
+    assert acct.gw is live and len(made) == 2
+    assert not acct._lock.locked()
+    await acct.close()
+
+
+@pytest.mark.asyncio
+async def test_ws_send_reset_rebuilds_the_tunnel_for_send(settings, monkeypatch):
+    """chat.stream is only written, so failing to send it is safe to repeat."""
+    made = _scripted_connect(monkeypatch, fail_on=("chat.stream",))
+    acct = MuseAccount({"id": "b6", "vm_id": "vm-2"}, settings)
+    acct.cookies = "hatch_sess=abc"
+
+    await asyncio.wait_for(acct.send({"items": [{"type": "text", "text": "hi"}]}),
+                           timeout=5)
+    assert made[0].closed and acct.gw is made[1] and len(made) == 2
+    await acct.close()
+
+
+@pytest.mark.asyncio
+async def test_auth_failure_is_not_retried(settings, monkeypatch):
+    """401/403 means expired cookies; reconnecting would only fail again."""
+    from app.muse.errors import MuseAuthError
+    made = _scripted_connect(monkeypatch, exc=MuseAuthError("Muse Cookie 已失效"))
+    acct = MuseAccount({"id": "b7", "vm_id": "vm-3"}, settings)
+    acct.cookies = "hatch_sess=abc"
+
+    with pytest.raises(MuseAuthError):
+        await asyncio.wait_for(acct.call("chat.history", timeout=5), timeout=5)
+    assert len(made) == 1, "驗證失敗不該重連重試"
+
+
+@pytest.mark.asyncio
+async def test_non_repeatable_request_is_not_resent_after_response_loss(settings, monkeypatch):
+    """A reply lost after session.start was sent must not create a 2nd session."""
+    from app.muse.errors import MuseTransportError, MuseUnavailableError
+    made = _scripted_connect(
+        monkeypatch, fail_on=("session.start",),
+        exc=MuseTransportError("與 Muse 的通道連線已中斷。", stage="recv"))
+    acct = MuseAccount({"id": "b8", "vm_id": "vm-4"}, settings)
+    acct.cookies = "hatch_sess=abc"
+
+    with pytest.raises(MuseUnavailableError) as exc:
+        await asyncio.wait_for(acct.call("session.start", timeout=5), timeout=5)
+    assert len(made) == 1 and made[0].closed
+    assert "CurlError" not in str(exc.value)
+    assert "連線" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_repeatable_request_is_resent_after_response_loss(settings, monkeypatch):
+    """chat.history is a GET, so a lost reply is simply asked for again."""
+    from app.muse.errors import MuseTransportError
+    made = _scripted_connect(
+        monkeypatch, fail_on=("chat.history",),
+        exc=MuseTransportError("與 Muse 的通道連線已中斷。", stage="recv"))
+    acct = MuseAccount({"id": "b9", "vm_id": "vm-5"}, settings)
+    acct.cookies = "hatch_sess=abc"
+
+    result = await asyncio.wait_for(acct.call("chat.history", timeout=5), timeout=5)
+    assert result == {"chat_events": []} and len(made) == 2
+    await acct.close()
+
+
+@pytest.mark.asyncio
+async def test_final_failure_is_a_chinese_message(settings, monkeypatch):
+    """If the retry also fails the UI must not show a raw English CurlError."""
+    from app.muse.errors import MuseUnavailableError
+    made = _scripted_connect(monkeypatch, always_dead=True)
+    acct = MuseAccount({"id": "b10", "vm_id": "vm-6"}, settings)
+    acct.cookies = "hatch_sess=abc"
+
+    with pytest.raises(MuseUnavailableError) as exc:
+        await asyncio.wait_for(acct.call("chat.history", timeout=5), timeout=5)
+    message = str(exc.value)
+    assert len(made) == 2
+    assert all(g.closed for g in made)
+    assert "CurlError" not in message and "WS_SEND" not in message
+    assert "再送出一次" in message
+
+
+def test_the_idle_window_is_short_enough_to_avoid_stale_tunnels():
+    assert IDLE_CLOSE_SECONDS <= 240
+
+
+@pytest.mark.asyncio
+async def test_vm_restart_502_is_retried_on_the_same_tunnel(settings, monkeypatch):
+    """While the VM restarts it answers 502/503; one more try keeps the turn."""
+    from app.muse.errors import MuseGatewayError
+
+    class _BusyOnce(_StubGateway):
+        def __init__(self, cookies, *, vm_id=None):
+            super().__init__(cookies, vm_id=vm_id)
+            self.busy = True
+
+        def call_json(self, method, **kw):
+            if self.busy:
+                self.busy = False
+                raise MuseGatewayError("Muse 的 VM 暫時無法使用，請稍後再試。", status=503)
+            return super().call_json(method, **kw)
+
+    _StubGateway.made = []
+    monkeypatch.setattr(protocol, "Gateway",
+                        lambda cookies, vm_id=None: _BusyOnce(cookies, vm_id=vm_id))
+    acct = MuseAccount({"id": "b11", "vm_id": "vm-7"}, settings)
+    acct.cookies = "hatch_sess=abc"
+
+    result = await asyncio.wait_for(acct.call("chat.history", timeout=5), timeout=10)
+    assert result == {"chat_events": []}
+    assert len(_StubGateway.made) == 1
+    assert not _StubGateway.made[0].closed, "VM 短暫忙碌不需要重建通道"
+    await acct.close()

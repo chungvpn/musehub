@@ -35,6 +35,30 @@ class MuseTimeoutError(MuseError):
     http_status = 504
 
 
+class MuseTransportError(MuseUnavailableError):
+    """The WebSocket tunnel to the VM died under us (peer reset / closed).
+
+    MuseHub keeps one Noise WebSocket per account and Muse's gateway/VM edge
+    can reset it mid-conversation, even while it is being polled. libcurl only
+    notices on the next write, so the failure surfaces as
+    ``Failed to WS_SEND, curl: (55) Send failure: Connection reset by peer``.
+
+    ``stage`` says where it broke:
+
+    * ``send`` -- nothing of this request reached the VM, so re-sending it on
+      a fresh tunnel cannot duplicate anything.
+    * ``recv`` -- the request had already been sent; only repeat it when the
+      method is safe to repeat (a GET / idempotent write).
+    """
+
+    kind = "disconnected"
+    http_status = 503
+
+    def __init__(self, message: str, *, stage: str = "send"):
+        super().__init__(message)
+        self.stage = stage
+
+
 class MuseGatewayError(MuseError):
     """The VM answered with a non-2xx application status."""
 

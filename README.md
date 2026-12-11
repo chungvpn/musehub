@@ -247,6 +247,7 @@ Cookie → POST muse.ai/api/auth/check   → access_token
 |---|---|
 | 測試顯示「Cookie 已失效」 | 重新登入 muse.ai、重新匯出 cookie（要有 `hatch_sess`） |
 | 「VM 暫時無法連上 / HTTP 502」 | Muse 的 VM 在休眠或重啟；系統會自動喚醒重試，稍後再試 |
+| 回覆錯誤出現 `Failed to WS_SEND, curl: (55) Connection reset by peer` | 1.3.2 之前的版本會把這個原始錯誤直接顯示，而且壞掉的通道會被一直重用，該帳號之後每一則都失敗。1.3.2 起通道斷線會自動重建並重試一次（送出階段失敗可直接重送；讀取階段只有 GET／冪等請求重試），並以繁體中文說明；通道最多重用 200 秒 |
 | 回覆很久沒出現 | 先看 `/healthz`；再看 `docker compose logs`。若帳號方案有限制，Muse 網頁上通常看得到該對話仍在執行 |
 | 一則卡在「思考中」、之後的訊息也都沒人回 | 1.3.1 起每次回覆都有硬上限（`HUB_REPLY_WATCHDOG`，預設約 5 分鐘）：卡住的那則會被標成「回覆逾時」，後面的訊息照常回。若整頁停住，重新載入即可；日誌會有一行 `reply watchdog fired` 或 `reply failed` 標明聊天室與訊息 |
 | 群組沒人回 | 模式是「不自動回」且沒 `@`；打 `@成員名`、`@all`，或用「全員輪流回／自動討論」 |
@@ -287,7 +288,7 @@ app/
   muse/browser_login.py  無頭 Chromium Email／密碼登入 → 自動抓 Cookie
   providers/         muse / openai 相容 / gemini / demo
   static/            單頁前端（HTML/CSS/JS）＋ PWA
-tests/               177 個自動化測試（另含 1 個需真實 Chromium 的手機畫面測試）
+tests/               194 個自動化測試（另含 1 個需真實 Chromium 的手機畫面測試）
 ```
 
 ---

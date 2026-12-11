@@ -32,6 +32,7 @@ from .errors import (
     MuseError,
     MuseGatewayError,
     MuseTimeoutError,
+    MuseTransportError,
     MuseUnavailableError,
 )
 from .proto import (
@@ -235,11 +236,27 @@ class WebSocketTransport:
             raise MuseUnavailableError(f"無法開啟 Muse 通道連線（{type(exc).__name__}）。") from None
 
     def send_bytes(self, data: bytes, timeout: float | None = 20.0) -> None:
-        self.ws.send_bytes(data, timeout=timeout)
+        try:
+            self.ws.send_bytes(data, timeout=timeout)
+        except Exception as exc:  # CurlError(43/55), WebSocketClosed, WebSocketError
+            if "timeout" in type(exc).__name__.lower():
+                raise MuseTimeoutError("傳送資料到 Muse 通道逾時。") from None
+            # Never echo the curl message: the wss URL carries the hatch token.
+            raise MuseTransportError(
+                "與 Muse 的通道連線已中斷，正在重新連線。", stage="send") from None
 
     def recv(self, timeout: float | None = None) -> tuple[bytes, int]:
-        data, flags = self.ws.recv(timeout=timeout)
-        return bytes(data), int(flags or 0)
+        try:
+            data, flags = self.ws.recv(timeout=timeout)
+        except Exception as exc:  # WebSocketClosed, CurlError(56), ...
+            if "timeout" in type(exc).__name__.lower():
+                raise  # _read_frame turns this into MuseTimeoutError
+            raise MuseTransportError(
+                "與 Muse 的通道連線已中斷，正在重新連線。", stage="recv") from None
+        flags = int(flags or 0)
+        if flags & 0x08:  # a WebSocket CLOSE frame from the VM
+            raise MuseTransportError("Muse 已關閉通道連線，正在重新連線。", stage="recv")
+        return bytes(data), flags
 
     def close(self) -> None:
         try:
@@ -348,7 +365,19 @@ class Gateway:
                 part = payload[index * chunk_size:(index + 1) * chunk_size]
                 fr = NoiseTransportFrame(chunk_id=chunk_id, chunk_index=index,
                                          total_chunks=total, payload=part)
-                self.ws.send_bytes(bytes(self.noise.encrypt(fr.SerializeToString())))
+                try:
+                    self.ws.send_bytes(bytes(self.noise.encrypt(fr.SerializeToString())))
+                except MuseError:
+                    raise
+                except Exception as exc:
+                    if "timeout" in type(exc).__name__.lower():
+                        raise MuseTimeoutError("傳送資料到 Muse 通道逾時。") from None
+                    # The VM already reset the socket (libcurl only reports it
+                    # here). Chunks sent before this point are dropped with the
+                    # tunnel, so the whole request can be sent again on a new
+                    # connection.
+                    raise MuseTransportError(
+                        "與 Muse 的通道連線已中斷，正在重新連線。", stage="send") from None
 
     def _read_frame(self, deadline: float | None = None) -> ServiceFrame:
         with self._recv_lock:
@@ -360,10 +389,16 @@ class Gateway:
                         raise MuseTimeoutError("等待 Muse 回應逾時。")
                 try:
                     data, _flags = self.ws.recv(timeout=remaining)
+                except MuseTransportError:
+                    raise
                 except Exception as exc:
                     if "timeout" in type(exc).__name__.lower():
                         raise MuseTimeoutError("等待 Muse 回應逾時。") from None
-                    raise MuseGatewayError(f"Muse 通道讀取失敗（{type(exc).__name__}）。") from None
+                    raise MuseTransportError(
+                        "與 Muse 的通道連線已中斷，正在重新連線。", stage="recv") from None
+                if int(_flags or 0) & 0x08:  # the VM sent a WebSocket CLOSE frame
+                    raise MuseTransportError(
+                        "Muse 已關閉通道連線，正在重新連線。", stage="recv")
                 try:
                     plain = bytes(self.noise.decrypt(bytes(data)))
                     ntf = NoiseTransportFrame()

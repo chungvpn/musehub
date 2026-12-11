@@ -228,6 +228,99 @@ def test_stream_id_increments():
         gw.close()
 
 
+# -- a peer that RSTs the Noise WebSocket (v1.3.2) -------------------------
+class _ResetTransport(FakeTransport):
+    """Handshake fine, then the VM's edge has reset the socket.
+
+    libcurl reports it only on the next operation with
+    ``Failed to WS_SEND, curl: (55) Send failure: Connection reset by peer``
+    (or WS_RECV when reading).
+    """
+
+    def __init__(self, server, *, stage="send"):
+        super().__init__(server)
+        self.stage = stage
+        self.sends = 0
+
+    def send_bytes(self, data, timeout=None):
+        self.sends += 1
+        if self.sends > 2 and self.stage == "send":  # 2 sends = Noise handshake
+            from curl_cffi.requests.exceptions import CurlError
+            raise CurlError("Failed to WS_SEND, curl: (55) Send failure: "
+                            "Connection reset by peer.")
+        return super().send_bytes(data, timeout)
+
+    def recv(self, timeout=None):
+        if self.sends > 2 and self.stage == "recv":
+            from curl_cffi.requests.exceptions import CurlError
+            raise CurlError("Failed to WS_RECV, curl: (56) Recv failure: "
+                            "Connection reset by peer.")
+        return super().recv(timeout)
+
+
+def _gateway_with(transport):
+    return protocol.Gateway("hatch_sess=x", vm_id="vm-test",
+                            transport_factory=lambda url, timeout: transport)
+
+
+def test_ws_send_reset_becomes_a_chinese_transport_error():
+    """A killed socket must not surface to the UI as a raw CurlError."""
+    from app.muse.errors import MuseTransportError
+    server = FakeGatewayServer()
+    server.start()
+    gw = _gateway_with(_ResetTransport(server, stage="send"))
+    try:
+        with pytest.raises(MuseTransportError) as exc:
+            gw.call_json("chat.history", body={"limit": 1})
+        assert exc.value.stage == "send"
+        text = str(exc.value)
+        assert "CurlError" not in text and "WS_SEND" not in text
+        assert "連線" in text
+    finally:
+        gw.close()
+
+
+def test_ws_recv_reset_is_marked_as_recv_stage():
+    from app.muse.errors import MuseTransportError
+    server = FakeGatewayServer()
+    server.start()
+    gw = _gateway_with(_ResetTransport(server, stage="recv"))
+    try:
+        with pytest.raises(MuseTransportError) as exc:
+            gw.call_json("chat.history", body={"limit": 1})
+        assert exc.value.stage == "recv"
+    finally:
+        gw.close()
+
+
+def test_websocket_close_frame_is_a_transport_error():
+    from app.muse.errors import MuseTransportError
+
+    class _Closing(FakeTransport):
+        def __init__(self, server):
+            super().__init__(server)
+            self.sends = 0
+
+        def send_bytes(self, data, timeout=None):
+            self.sends += 1
+            return super().send_bytes(data, timeout)
+
+        def recv(self, timeout=None):
+            if self.sends > 2:
+                return b"", 0x08  # CLOSE frame
+            return super().recv(timeout)
+
+    server = FakeGatewayServer()
+    server.start()
+    gw = _gateway_with(_Closing(server))
+    try:
+        with pytest.raises(MuseTransportError) as exc:
+            gw.call_json("chat.history", body={"limit": 1})
+        assert exc.value.stage == "recv"
+    finally:
+        gw.close()
+
+
 def test_chunked_response_reassembly_out_of_order():
     big = json.dumps({"ok": True, "result": {"blob": "x" * 5000}}, ensure_ascii=False).encode()
     server = FakeGatewayServer(chunks=3, body=big, interleave=True)
