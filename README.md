@@ -285,7 +285,7 @@ app/
   muse/browser_login.py  無頭 Chromium Email／密碼登入 → 自動抓 Cookie
   providers/         muse / openai 相容 / gemini / demo
   static/            單頁前端（HTML/CSS/JS）＋ PWA
-tests/               176 個自動化測試（另含 1 個需真實 Chromium 的手機畫面測試）
+tests/               177 個自動化測試（另含 1 個需真實 Chromium 的手機畫面測試）
 ```
 
 ---

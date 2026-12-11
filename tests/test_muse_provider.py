@@ -13,7 +13,7 @@ import pytest
 from app.config import Settings
 from app.muse import protocol
 from app.providers.base import ProviderError, ReplyContext
-from app.providers.muse_provider import MuseProvider, event_resources
+from app.providers.muse_provider import MuseProvider, event_resources, resource_name
 from tests.test_proto import FakeGatewayServer, FakeTransport
 
 PNG = (b"\x89PNG\r\n\x1a\n" + b"0" * 40)
@@ -259,6 +259,12 @@ def test_event_resources_reads_generated_media():
     assert "sandbox://workspace/out/pic.png" in paths
     assert any("/media/raw/workspace/out/clip.mp4" in p for p in paths)
     assert all(r.get("mime") for r in rows)
+
+
+def test_resource_name_borrows_the_extension_from_the_path():
+    assert resource_name({"label": "Generated image"},
+                         "sandbox://workspace/out/pic.png") == "Generated image.png"
+    assert resource_name({}, "sandbox://workspace/out/pic.png") == "pic.png"
 
 
 def test_event_resources_ignores_user_uploads():

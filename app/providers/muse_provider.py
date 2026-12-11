@@ -183,9 +183,12 @@ def event_resources(ev: dict) -> list[dict]:
 
 
 def resource_name(res: dict, path: str) -> str:
-    name = res.get("label") or res.get("filename")
-    if not name:
-        name = Path(path.split("?", 1)[0].rstrip("/")).name or "muse-output"
+    path_name = Path(path.split("?", 1)[0].rstrip("/")).name
+    name = res.get("label") or res.get("filename") or path_name or "muse-output"
+    # A caption like "Generated image" has no extension; borrow the file's own
+    # so the attachment store can classify it.
+    if "." not in str(name) and "." in path_name:
+        name = f"{name}{Path(path_name).suffix}"
     return safe_filename(name, fallback="muse-output")
 
 
@@ -403,6 +406,8 @@ class MuseProvider(BaseProvider):
                 except MuseError:
                     continue
                 if not data:
+                    continue
+                if len(data) > int(getattr(self.settings, "max_upload_bytes", 0) or 0):
                     continue
                 saved = await ctx.emit_attachment(data, name, mime)
                 if saved:
