@@ -15,6 +15,7 @@ Rules that keep a group from turning into an endless bot argument:
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from typing import Iterable
@@ -62,6 +63,8 @@ def _mention_pattern(name: str) -> re.Pattern:
 
 
 ALL_TOKENS = ("@all", "@ALL", "@所有人", "@全部", "@everyone", "＠all", "＠所有人")
+
+log = logging.getLogger("musehub.hub")
 
 # How many bounded passes an @all / auto_mode="discuss" turn makes over the
 # members. Two passes is enough for each member to answer the others once
@@ -314,24 +317,41 @@ class Hub:
         return task
 
     async def _run_turn(self, room_id: str, user_msg: dict) -> None:
-        async with self._lock(room_id):
-            room = self.db.get_room(room_id)
-            if not room:
-                return
-            members = self.room_members(room_id)
-            responders = plan_responders(room, members, user_msg["text"])
-            limit = self.settings.max_bot_replies_per_turn
-            if is_discussion_turn(room, members, user_msg["text"]):
-                # A two-pass discussion is intentional; let the second pass
-                # through even when HUB_MAX_REPLIES is set low.
-                limit = max(limit, len(responders))
-            responders = responders[:limit]
-            members_with_secret = {b["id"]: b for b in self.room_members(room_id, with_secret=True)}
-            for bot in responders:
-                if room_id in self._stop:
-                    break
-                await self._reply_once(room, bot, members, members_with_secret, user_msg)
-            self.bus.publish("turn.done", {"room_id": room_id, "user_message_id": user_msg["id"]})
+        try:
+            async with self._lock(room_id):
+                room = self.db.get_room(room_id)
+                if not room:
+                    return
+                members = self.room_members(room_id)
+                responders = plan_responders(room, members, user_msg["text"])
+                limit = self.settings.max_bot_replies_per_turn
+                if is_discussion_turn(room, members, user_msg["text"]):
+                    # A two-pass discussion is intentional; let the second pass
+                    # through even when HUB_MAX_REPLIES is set low.
+                    limit = max(limit, len(responders))
+                responders = responders[:limit]
+                members_with_secret = {b["id"]: b for b in self.room_members(room_id, with_secret=True)}
+                for bot in responders:
+                    if room_id in self._stop:
+                        break
+                    await self._reply_once(room, bot, members, members_with_secret, user_msg)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Without this the exception died with the task and the room just
+            # looked "stuck"; the log now names the room and the message.
+            log.exception("turn failed: room=%s user_message=%s", room_id, user_msg.get("id"))
+        finally:
+            self.bus.publish("turn.done", {"room_id": room_id,
+                                           "user_message_id": user_msg["id"]})
+
+    def reply_watchdog_seconds(self) -> float:
+        """Hard ceiling for one bot reply, so a stuck provider cannot hold the
+        room lock forever (that is what froze the chat in v1.3.0)."""
+        configured = float(getattr(self.settings, "reply_watchdog_seconds", 0) or 0)
+        if configured > 0:
+            return configured
+        return max(self.settings.muse_reply_timeout, self.settings.api_timeout) + 60
 
     async def _reply_once(self, room: dict, bot: dict, members: list[dict],
                           with_secret: dict, user_msg: dict) -> None:
@@ -386,7 +406,10 @@ class Hub:
         last_flush = 0.0
         error: str | None = None
         error_kind = ""
-        try:
+        watchdog = self.reply_watchdog_seconds()
+
+        async def pump() -> None:
+            nonlocal text, last_flush
             provider = self.registry.get(bot_full)
             async for delta in provider.stream(ctx):
                 text += delta
@@ -401,19 +424,36 @@ class Hub:
                 current = self.db.get_message(handle["id"]) or {}
                 if not current.get("attachments"):
                     raise ProviderError("沒有收到任何回覆內容。", kind="empty")
+
+        try:
+            # One reply may never run longer than the watchdog: a provider (or
+            # the Muse tunnel) that stops answering must fail this message
+            # instead of holding the room lock and freezing every later turn.
+            await asyncio.wait_for(pump(), timeout=watchdog)
         except asyncio.CancelledError:
             self.db.update_message(handle["id"], status="cancelled", text=text)
             raise
+        except (asyncio.TimeoutError, TimeoutError):
+            error = f"回覆逾時：超過 {int(watchdog)} 秒仍未完成，已中止這次回覆。"
+            error_kind = "timeout"
+            log.warning("reply watchdog fired: room=%s bot=%s message=%s",
+                        room["id"], bot["id"], handle["id"])
         except ProviderError as exc:
             error, error_kind = str(exc), exc.kind
+            log.warning("reply failed: room=%s bot=%s message=%s kind=%s err=%s",
+                        room["id"], bot["id"], handle["id"], error_kind, error)
         except Exception as exc:  # provider/network/muse errors
             from .muse.errors import MuseError
             if isinstance(exc, MuseError):
                 error = str(exc)
                 error_kind = exc.kind
+                log.warning("reply failed: room=%s bot=%s message=%s kind=%s err=%s",
+                            room["id"], bot["id"], handle["id"], error_kind, error)
             else:
                 error = f"回覆失敗（{type(exc).__name__}）：{exc}"
                 error_kind = "unknown"
+                log.exception("reply crashed: room=%s bot=%s message=%s",
+                              room["id"], bot["id"], handle["id"])
         finally:
             self.bus.publish("typing", {"room_id": room["id"], "bot_id": bot["id"],
                                         "name": bot["name"], "state": "idle"})

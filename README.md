@@ -191,6 +191,7 @@ Safari 開你的 MuseHub 網址（例如 `https://musehub.example.com`）→ 分
 | `MUSE_REPLY_TIMEOUT` | `240` | 等 Muse 回覆的上限（秒） |
 | `MUSE_POLL_INTERVAL` | `1.5` | 讀取 Muse 對話的間隔（秒） |
 | `MUSE_QUIET_SECONDS` | `6` | 回覆安靜多久視為完成（秒） |
+| `HUB_REPLY_WATCHDOG` | 自動 | 單次回覆的硬上限（秒）；`0`＝`MUSE_REPLY_TIMEOUT`／`API_REPLY_TIMEOUT` 較大者 + 60。模型卡住時只讓該則回覆逾時，不會鎖住整個聊天室 |
 | `HUB_HISTORY_LIMIT` | `50` | 送給模型的最後訊息數 |
 | `HUB_MAX_REPLIES` | `20` | 一則發言最多觸發幾個機器人（`@all`／自動討論不受此限，固定跑完 2 輪） |
 | `HUB_MAX_UPLOAD_MB` | `25` | 單一附件的上限（MB）；前端的提示與伺服器檢查共用這個值 |
@@ -247,6 +248,7 @@ Cookie → POST muse.ai/api/auth/check   → access_token
 | 測試顯示「Cookie 已失效」 | 重新登入 muse.ai、重新匯出 cookie（要有 `hatch_sess`） |
 | 「VM 暫時無法連上 / HTTP 502」 | Muse 的 VM 在休眠或重啟；系統會自動喚醒重試，稍後再試 |
 | 回覆很久沒出現 | 先看 `/healthz`；再看 `docker compose logs`。若帳號方案有限制，Muse 網頁上通常看得到該對話仍在執行 |
+| 一則卡在「思考中」、之後的訊息也都沒人回 | 1.3.1 起每次回覆都有硬上限（`HUB_REPLY_WATCHDOG`，預設約 5 分鐘）：卡住的那則會被標成「回覆逾時」，後面的訊息照常回。若整頁停住，重新載入即可；日誌會有一行 `reply watchdog fired` 或 `reply failed` 標明聊天室與訊息 |
 | 群組沒人回 | 模式是「不自動回」且沒 `@`；打 `@成員名`、`@all`，或用「全員輪流回／自動討論」 |
 | 想清掉某個 Muse 對話 | 到 Muse 網頁刪除該 session，MuseHub 下次回覆會自動建新的 |
 | 換了 `HUB_SECRET` 後全部要重貼 | 這是預期行為；金鑰換了舊密文解不開 |

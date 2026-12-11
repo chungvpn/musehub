@@ -7,13 +7,21 @@ reply is quiet, and a deleted-session retry.
 
 import asyncio
 import json
+import time
 
 import pytest
 
 from app.config import Settings
 from app.muse import protocol
 from app.providers.base import ProviderError, ReplyContext
-from app.providers.muse_provider import MuseProvider, event_resources, resource_name
+from app.providers.muse_provider import (
+    IDLE_CLOSE_SECONDS,
+    MuseAccount,
+    MuseProvider,
+    event_resources,
+    resource_name,
+)
+from app.muse.errors import MuseTimeoutError
 from tests.test_proto import FakeGatewayServer, FakeTransport
 
 PNG = (b"\x89PNG\r\n\x1a\n" + b"0" * 40)
@@ -397,3 +405,125 @@ async def test_muse_generated_image_is_downloaded_and_attached(monkeypatch, tmp_
     assert saved[0][2] == PNG
     assert any(path.startswith("/media/raw/workspace/out/pic.png")
                for path, _ in script.bodies)
+
+
+# -- idle tunnel handling (regression for the v1.3.0 room freeze) -----------
+class _StubGateway:
+    """Stands in for protocol.Gateway: no sockets, records close()."""
+
+    made: list = []
+
+    def __init__(self, cookies, *, vm_id=None):
+        self.cookies = cookies
+        self.vm_id = vm_id
+        self.closed = False
+        self.calls: list[str] = []
+        _StubGateway.made.append(self)
+
+    def call_json(self, method, **kw):
+        self.calls.append(method)
+        return {"chat_events": []}
+
+    def _open(self, method, **kw):
+        self.calls.append(method)
+        return 1
+
+    def download_file(self, ref, *, timeout=300.0):
+        return b"data"
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_idle_tunnel_is_replaced_without_deadlock(settings, monkeypatch):
+    """A tunnel idle longer than IDLE_CLOSE_SECONDS must be dropped inline.
+
+    v1.3.0 called ``close()`` from ``_connect()`` while the account lock was
+    already held; asyncio.Lock is not reentrant, so the first request after a
+    >15 minute pause waited forever on its own lock, the room lock stayed held
+    and every later message in that room was never answered.
+    """
+    _StubGateway.made = []
+    monkeypatch.setattr(protocol, "Gateway", _StubGateway)
+
+    acct = MuseAccount({"id": "b1", "vm_id": "vm-1"}, settings)
+    acct.cookies = "hatch_sess=abc"
+    stale = _StubGateway("c")
+    acct.gw = stale
+    acct._last_used = time.monotonic() - (IDLE_CLOSE_SECONDS + 5)
+
+    started = time.monotonic()
+    result = await asyncio.wait_for(acct.call("chat.history", timeout=5), timeout=5)
+    elapsed = time.monotonic() - started
+
+    assert result == {"chat_events": []}
+    assert elapsed < 3, "閒置重連不該卡住"
+    assert stale.closed, "閒置的通道要先關掉"
+    assert acct.gw is not stale and acct.gw in _StubGateway.made
+    assert not acct._lock.locked()
+    await acct.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_tunnel_reconnect_on_send_and_download(settings, monkeypatch):
+    """send()/download() take the same locked path, so both must recover too."""
+    _StubGateway.made = []
+    monkeypatch.setattr(protocol, "Gateway", _StubGateway)
+
+    acct = MuseAccount({"id": "b2", "vm_id": ""}, settings)
+    acct.cookies = "hatch_sess=abc"
+
+    for action in ("send", "download"):
+        stale = _StubGateway("c")
+        acct.gw = stale
+        acct._last_used = time.monotonic() - (IDLE_CLOSE_SECONDS + 5)
+        if action == "send":
+            await asyncio.wait_for(acct.send({"items": []}), timeout=5)
+        else:
+            assert await asyncio.wait_for(
+                acct.download("sandbox://workspace/x.png"), timeout=5) == b"data"
+        assert stale.closed, f"{action} 沒有關掉閒置通道"
+        assert acct.gw is not stale
+        assert not acct._lock.locked()
+    await acct.close()
+
+
+@pytest.mark.asyncio
+async def test_fresh_tunnel_is_reused(settings, monkeypatch):
+    """The idle rule must not reconnect on every call."""
+    _StubGateway.made = []
+    monkeypatch.setattr(protocol, "Gateway", _StubGateway)
+
+    acct = MuseAccount({"id": "b3", "vm_id": "vm-9"}, settings)
+    acct.cookies = "hatch_sess=abc"
+    await acct.call("chat.history", timeout=5)
+    first = acct.gw
+    await acct.call("chat.history", timeout=5)
+    assert acct.gw is first and len(_StubGateway.made) == 1
+    await acct.close()
+    assert first.closed
+
+
+@pytest.mark.asyncio
+async def test_wait_for_timeout_drops_the_tunnel(settings, monkeypatch):
+    """A worker thread that never answers must not be left on the socket."""
+    class _SlowGateway(_StubGateway):
+        def call_json(self, method, **kw):
+            time.sleep(1.0)
+            return {}
+
+    _StubGateway.made = []
+    monkeypatch.setattr(protocol, "Gateway", _SlowGateway)
+
+    settings = Settings(db_path=settings.db_path, password="p", secret="s",
+                        muse_reply_timeout=5.0, muse_poll_interval=0.05,
+                        muse_quiet_seconds=0.15)
+    acct = MuseAccount({"id": "b4", "vm_id": "vm-1"}, settings)
+    acct.cookies = "hatch_sess=abc"
+    acct.gw = _SlowGateway("c")
+    acct._last_used = time.monotonic()
+    with pytest.raises(MuseTimeoutError):
+        await acct.call("chat.history", timeout=-4.9)  # wait_for budget 0.1 s
+    assert acct.gw is None, "逾時後要丟掉通道，避免舊執行緒搶走新請求的回應"
+    assert not acct._lock.locked()

@@ -41,6 +41,7 @@ class Settings:
     muse_poll_interval: float = 1.5
     muse_quiet_seconds: float = 6.0
     api_timeout: float = 300.0
+    reply_watchdog_seconds: float = 0.0
     history_limit: int = 50
     max_bot_replies_per_turn: int = 20
     muse_login_ttl: float = 300.0
@@ -66,6 +67,7 @@ class Settings:
             muse_poll_interval=_float("MUSE_POLL_INTERVAL", 1.5),
             muse_quiet_seconds=_float("MUSE_QUIET_SECONDS", 6.0),
             api_timeout=_float("API_REPLY_TIMEOUT", 300.0),
+            reply_watchdog_seconds=_float("HUB_REPLY_WATCHDOG", 0.0),
             history_limit=_int("HUB_HISTORY_LIMIT", 50),
             max_bot_replies_per_turn=_int("HUB_MAX_REPLIES", 20),
             muse_login_ttl=_float("MUSE_LOGIN_TTL", 300.0),

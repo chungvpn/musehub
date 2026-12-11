@@ -536,3 +536,60 @@ def test_static_files_do_not_leak_source(client):
         assert res.status_code in (200, 404)
         assert "FastAPI" not in res.text
         assert "def create_app" not in res.text
+
+
+# -- stuck replies must not freeze the room (v1.3.1) ------------------------
+class HangingProvider:
+    """Stops answering: yields nothing and never returns on its own."""
+
+    def __init__(self):
+        self.contexts = []
+
+    async def stream(self, ctx):
+        self.contexts.append(ctx)
+        await asyncio.sleep(3600)
+        yield ""  # pragma: no cover
+
+
+def test_hung_reply_hits_watchdog_and_room_recovers(auth_client):
+    """v1.3.0: one reply that never returned held the room lock forever, so
+    Muse1 stayed on 「思考中」 and every later message in the room was silently
+    never answered (no bot message at all). The watchdog turns that into one
+    failed bubble and keeps the room usable."""
+    hub = auth_client.app.state.hub
+    assert hub.reply_watchdog_seconds() >= auth_client.app.state.settings.muse_reply_timeout + 60
+    auth_client.app.state.settings.reply_watchdog_seconds = 0.4
+
+    bot = make_bot(auth_client, "卡住的")
+    install(auth_client.app, {bot["id"]: HangingProvider()})
+    room = make_room(auth_client, kind="direct", bot_id=bot["id"])
+    send(auth_client, room["id"], "開始")
+    assert wait_for(lambda: any(m["status"] == "error" for m in messages(auth_client, room["id"])))
+    err = [m for m in messages(auth_client, room["id"]) if m["status"] == "error"][0]
+    assert err["meta"]["kind"] == "timeout"
+    assert "逾時" in err["error"]
+
+    # The next message must be answered instead of queueing behind the stuck turn.
+    install(auth_client.app, {bot["id"]: FakeProvider(text="恢復正常")})
+    send(auth_client, room["id"], "還在嗎")
+    assert wait_for(lambda: any(m["sender_type"] == "bot" and m["status"] == "done"
+                                for m in messages(auth_client, room["id"])))
+    done = [m for m in messages(auth_client, room["id"])
+            if m["sender_type"] == "bot" and m["status"] == "done"][0]
+    assert done["text"] == "恢復正常"
+
+
+def test_group_of_three_discussion_finishes_every_pass(auth_client):
+    """The reported setup: 3 members + discuss mode = two passes over all 3."""
+    created = [make_bot(auth_client, n) for n in ("Muse1", "Muse2", "Muse3")]
+    install(auth_client.app, {b["id"]: SequencedProvider([{"text": f"{b['name']} 的看法"}])
+                              for b in created})
+    room = make_room(auth_client, kind="group", name="三隻討論",
+                     member_ids=[b["id"] for b in created], auto_mode="discuss")
+    send(auth_client, room["id"], "重新討論")
+    assert wait_for(lambda: len([m for m in messages(auth_client, room["id"])
+                                 if m["sender_type"] == "bot"
+                                 and m["status"] == "done"]) == 6, timeout=10)
+    names = [m["sender_name"] for m in messages(auth_client, room["id"])
+             if m["sender_type"] == "bot"]
+    assert names == ["Muse1", "Muse2", "Muse3", "Muse1", "Muse2", "Muse3"]

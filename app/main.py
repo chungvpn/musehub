@@ -25,7 +25,7 @@ from .security import MIN_PASSWORD_LENGTH, SESSION_COOKIE, Security
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 
 def _client_ip(request: Request) -> str:

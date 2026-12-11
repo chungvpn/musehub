@@ -44,8 +44,15 @@ class MuseAccount:
 
     # -- connection --------------------------------------------------------
     async def _connect(self) -> protocol.Gateway:
+        """Return a live tunnel. Callers must already hold ``self._lock``.
+
+        Never call ``close()`` from here: it takes ``self._lock`` again, and an
+        ``asyncio.Lock`` is not reentrant. Doing so made the first request after
+        a >15 minute pause wait on a lock the same coroutine already held, which
+        froze the whole room forever (v1.3.0 bug, fixed in 1.3.1).
+        """
         if self.gw is not None and time.monotonic() - self._last_used > IDLE_CLOSE_SECONDS:
-            await self.close()
+            await self._drop()
         if self.gw is None:
             self.gw = await asyncio.to_thread(
                 protocol.Gateway, self.cookies, vm_id=(self.bot.get("vm_id") or None))
@@ -62,6 +69,12 @@ class MuseAccount:
             except (MuseUnavailableError, MuseTimeoutError):
                 await self._drop()
                 raise
+            except asyncio.TimeoutError:
+                # The worker thread is still inside the tunnel; drop it so the
+                # next request starts on a fresh socket instead of racing the
+                # abandoned reader for the same frames.
+                await self._drop()
+                raise MuseTimeoutError(f"{method} 等待 Muse 回應逾時。") from None
             except MuseGatewayError as exc:
                 # A protocol-level error (-1) or 401 poisons the socket; a 404
                 # (missing session) is about one request, keep the tunnel.
@@ -72,14 +85,29 @@ class MuseAccount:
     async def send(self, body: dict) -> None:
         async with self._lock:
             gw = await self._connect()
-            await asyncio.wait_for(asyncio.to_thread(gw._open, "chat.stream", body=body), 30)
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(gw._open, "chat.stream", body=body), 30)
+            except asyncio.TimeoutError:
+                await self._drop()
+                raise MuseTimeoutError("送出訊息到 Muse 逾時。") from None
+            except (MuseUnavailableError, MuseTimeoutError):
+                await self._drop()
+                raise
 
     async def download(self, ref, *, timeout: float = 300.0) -> bytes:
         """Fetch a workspace file through the Noise tunnel (not plain TLS)."""
         async with self._lock:
             gw = await self._connect()
-            return await asyncio.wait_for(
-                asyncio.to_thread(gw.download_file, ref, timeout=timeout), timeout + 10)
+            try:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(gw.download_file, ref, timeout=timeout), timeout + 10)
+            except asyncio.TimeoutError:
+                await self._drop()
+                raise MuseTimeoutError("下載 Muse 產出的檔案逾時。") from None
+            except (MuseUnavailableError, MuseTimeoutError):
+                await self._drop()
+                raise
 
     async def write_file(self, path: str, data: bytes) -> dict:
         """Write bytes into the account's VM workspace via POST /fs/write."""
