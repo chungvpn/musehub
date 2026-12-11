@@ -44,6 +44,10 @@ class Settings:
     history_limit: int = 50
     max_bot_replies_per_turn: int = 20
     muse_login_ttl: float = 300.0
+    upload_dir: str = ""
+    max_upload_bytes: int = 25 * 1024 * 1024
+    muse_media_timeout: float = 120.0
+    muse_media_idle: float = 25.0
     allow_no_password: bool = False
     cookie_secure: bool = field(default=None)  # type: ignore[assignment]
 
@@ -65,6 +69,9 @@ class Settings:
             history_limit=_int("HUB_HISTORY_LIMIT", 50),
             max_bot_replies_per_turn=_int("HUB_MAX_REPLIES", 20),
             muse_login_ttl=_float("MUSE_LOGIN_TTL", 300.0),
+            max_upload_bytes=_int("HUB_MAX_UPLOAD_MB", 25) * 1024 * 1024,
+            muse_media_timeout=_float("MUSE_MEDIA_TIMEOUT", 120.0),
+            muse_media_idle=_float("MUSE_MEDIA_IDLE", 25.0),
             allow_no_password=_bool("HUB_ALLOW_NO_PASSWORD", False),
             cookie_secure=(None if cert is None else cert.strip().lower() in ("1", "true", "yes")),
         )
@@ -79,7 +86,10 @@ class Settings:
             s.secret = "password-derived:" + s.password
         if not s.password:
             s.password = "dev-open"
-        Path(s.db_path).parent.mkdir(parents=True, exist_ok=True)
+        base = Path(s.db_path).parent
+        base.mkdir(parents=True, exist_ok=True)
+        s.upload_dir = os.getenv("HUB_UPLOAD_DIR") or str(base / "uploads")
+        Path(s.upload_dir).mkdir(parents=True, exist_ok=True)
         return s
 
     @property

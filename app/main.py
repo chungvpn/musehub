@@ -3,14 +3,16 @@
 import asyncio
 import json
 import os
+import urllib.parse
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .attachments import AttachmentError, AttachmentStore, public_attachment
 from .config import Settings
 from .db import AUTO_MODES, BOT_KINDS, Database
 from .hub import EventBus, Hub
@@ -23,7 +25,7 @@ from .security import MIN_PASSWORD_LENGTH, SESSION_COOKIE, Security
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-VERSION = "1.2.3"
+VERSION = "1.3.0"
 
 
 def _client_ip(request: Request) -> str:
@@ -41,11 +43,14 @@ def _wants_https(request: Request) -> bool:
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     db = Database(settings.db_path)
+    if not settings.upload_dir:
+        settings.upload_dir = str(Path(settings.db_path).parent / "uploads")
+    store = AttachmentStore(settings.upload_dir)
     security = Security(settings.password, settings.secret, settings.session_days,
                         store=db)
     bus = EventBus()
     registry = ProviderRegistry(settings)
-    hub = Hub(db, settings, registry, bus, security)
+    hub = Hub(db, settings, registry, bus, security, store=store)
     login_manager = BrowserLoginManager(ttl_seconds=settings.muse_login_ttl)
 
     @asynccontextmanager
@@ -67,6 +72,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.hub = hub
     app.state.registry = registry
     app.state.browser_login = login_manager
+    app.state.store = store
 
     # -- auth --------------------------------------------------------------
     def is_authed(request: Request) -> bool:
@@ -88,7 +94,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def guards(request: Request, call_next):
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             length = request.headers.get("content-length")
-            if length and length.isdigit() and int(length) > 8 * 1024 * 1024:
+            # Uploads get their own (bounded) allowance; JSON bodies stay small.
+            limit = settings.max_upload_bytes + 1024 * 1024 \
+                if request.url.path == "/api/uploads" else 8 * 1024 * 1024
+            if length and length.isdigit() and int(length) > limit:
                 return JSONResponse({"detail": "內容過大"}, status_code=413)
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -143,7 +152,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         member_ids: list[str] | None = None
 
     class MessageIn(BaseModel):
-        text: str = Field(min_length=1, max_length=20000)
+        text: str = Field(default="", max_length=20000)
+        attachment_ids: list[str] = Field(default_factory=list, max_length=10)
 
     class MuseLoginStartIn(BaseModel):
         identifier: str = Field(min_length=1, max_length=200)
@@ -195,7 +205,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "bot_kinds": list(BOT_KINDS),
                 "password_source": security.password_source,
                 "password_changed_at": security.password_changed_at,
-                "min_password_length": MIN_PASSWORD_LENGTH}
+                "min_password_length": MIN_PASSWORD_LENGTH,
+                "max_upload_bytes": settings.max_upload_bytes,
+                "attachment_kinds": ["image", "video", "audio", "file"]}
 
     @app.post("/api/change-password")
     async def change_password(body: ChangePasswordIn, request: Request,
@@ -223,6 +235,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         changed_at = security.change_password(body.current_password, body.new_password)
         return {"ok": True, "password_source": security.password_source,
                 "password_changed_at": changed_at}
+
+    # -- attachments -------------------------------------------------------
+    @app.post("/api/uploads")
+    async def upload_file(request: Request, file: UploadFile = File(...),
+                          _: None = Depends(require_auth)):
+        """Store one chat attachment. The browser posts multipart/form-data."""
+        require_csrf(request)
+        filename = file.filename or "file"
+        try:
+            saved = await asyncio.to_thread(
+                store.save_stream, file.file, filename, file.content_type or "",
+                max_bytes=settings.max_upload_bytes)
+        except AttachmentError as exc:
+            message = str(exc)
+            status = 413 if "上限" in message else 400
+            raise HTTPException(status_code=status, detail=message) from exc
+        finally:
+            await file.close()
+        row = db.add_attachment(
+            att_id=saved["id"], kind=saved["kind"], filename=saved["filename"],
+            mime=saved["mime"], size=saved["size"], path=saved["path"],
+            sha256=saved.get("sha256") or "", origin="user")
+        return {"attachment": public_attachment(row),
+                "max_bytes": settings.max_upload_bytes}
+
+    @app.get("/api/media/{att_id}")
+    async def get_media(att_id: str, download: int = 0, _: None = Depends(require_auth)):
+        row = db.get_attachment(att_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="找不到附件")
+        try:
+            path = store.resolve(row["path"])
+        except AttachmentError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="附件檔案不存在")
+        inline = row["kind"] in ("image", "video", "audio") and not download
+        if row["mime"] == "application/pdf" and not download:
+            inline = True
+        headers = {"Cache-Control": "private, max-age=86400"}
+        if inline:
+            headers["Content-Disposition"] = "inline"
+        else:
+            quoted = urllib.parse.quote(row["filename"], safe="")
+            headers["Content-Disposition"] = (
+                f"attachment; filename=\"attachment\"; filename*=UTF-8''{quoted}")
+        return FileResponse(path, media_type=row["mime"] or "application/octet-stream",
+                            headers=headers)
 
     # -- bots --------------------------------------------------------------
     @app.get("/api/bots")
@@ -450,11 +510,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not room:
             raise HTTPException(status_code=404, detail="找不到聊天室")
         text = body.text.strip()
-        if not text:
-            raise HTTPException(status_code=400, detail="訊息不能是空白")
+        if not text and not body.attachment_ids:
+            raise HTTPException(status_code=400, detail="請輸入訊息或附上檔案")
         if not room["member_ids"]:
             raise HTTPException(status_code=400, detail="這個聊天室沒有成員")
-        msg = hub.add_user_message(room_id, text)
+        rows = db.list_attachments(body.attachment_ids)
+        if len(rows) != len(dict.fromkeys(body.attachment_ids)):
+            raise HTTPException(status_code=400, detail="附件不存在或已刪除，請重新上傳")
+        attachments = [public_attachment(row) for row in rows]
+        msg = hub.add_user_message(room_id, text, attachments)
         hub.start_turn(room_id, msg)
         return {"message": msg}
 

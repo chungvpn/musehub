@@ -27,9 +27,25 @@ class ReplyContext:
     save_session: Callable[[str], Awaitable[None]] | None = None
     cancel_check: Callable[[], bool] | None = None
     on_status: Callable[[str, str], Awaitable[None]] | None = None
+    # Files the user attached to this turn. ``path`` is an absolute local path
+    # the provider may read; the other keys match the public API shape.
+    attachments: list[dict] = field(default_factory=list)
+    # Providers call this with new bytes (a generated image, a file the agent
+    # produced) so the hub can store it and push it to the open messages.
+    add_attachment: Callable[..., Awaitable[dict | None]] | None = None
 
     def cancelled(self) -> bool:
         return bool(self.cancel_check and self.cancel_check())
+
+    async def emit_attachment(self, data: bytes, filename: str, mime: str = "",
+                              kind: str | None = None) -> dict | None:
+        if not self.add_attachment or not data:
+            return None
+        try:
+            return await self.add_attachment(data=data, filename=filename,
+                                             mime=mime, kind=kind)
+        except Exception:
+            return None
 
 
 class BaseProvider:

@@ -13,6 +13,8 @@ password-protected, cookies and API keys encrypted at rest in a single SQLite fi
 用 `@點名` 指定誰回話。
 
 - 手機優先的網頁介面，iPhone 可「加入主畫面」當 App（PWA）
+- **圖片與檔案**：📎 上傳、貼上剪貼簿圖片、氣泡內看圖／播影片、下載附件；
+  AI 產生的圖片／影片也會自動存回 MuseHub 顯示
 - 桌機雙欄配置、深／淺色自動切換
 - 後台管理 10 個 Muse 帳號名額 ＋任意數量 API 機器人，每個都有「測試連線」
 - 密碼登入保護，Cookie／API Key 加密儲存在伺服器
@@ -138,6 +140,30 @@ MuseHub 內建無頭瀏覽器登入，不用自己開 DevTools 抓 Cookie：
 
 回覆跑到一半想停：輸入框左側的 ■ 按鈕（只停止，不會刪訊息）。
 
+### 圖片與檔案
+
+輸入框左邊的 **📎** 可以一次選多個檔案，也可以直接在輸入框 **貼上剪貼簿裡的圖片**。
+選好後，輸入框上方會出現縮圖／檔名列，按 `×` 可移除；按送出就會跟訊息一起送給這一輪
+回覆的 AI。
+
+| 類型 | 格式 | 顯示方式 |
+|---|---|---|
+| 圖片 | jpg、jpeg、png、gif、webp | 氣泡內縮圖，點一下全螢幕預覽 |
+| 影片 | mp4、webm、mov、m4v | 氣泡內 `<video>` 播放 |
+| 音訊 | mp3、wav、m4a、ogg、aac | 氣泡內播放器 |
+| 文件 | pdf、txt、md、csv、json、zip、docx、xlsx、pptx… | 檔名＋大小下載連結 |
+
+- 單檔上限預設 **25 MB**（`HUB_MAX_UPLOAD_MB` 可改）。超過會在選檔時就提示，
+  伺服器端也再檢查一次。
+- 附件存在 `data/uploads/年/月/`，資料庫只記中繼資料；讀取一定要登入，
+  `GET /api/media/{id}` 不會變成公開圖床。
+- 各家的送法：OpenAI 相容把圖片轉 `image_url` data URL、文字檔內嵌內容；
+  Gemini 用 `inlineData`（也支援 PDF）；Muse 圖片以 base64 內嵌在 `chat.stream`，
+  檔案則用 `POST /fs/write` 寫進 VM 的 `workspace/uploads/`，再以 Muse 自己的
+  `[file:<mime> workspace/…]` 標記告知 agent。
+- Muse 產生的圖片／影片會在文字回覆後約 20 秒單獨出現；MuseHub 會在背景輪詢歷史、
+  透過 Noise 通道 `GET /media/raw/...` 抓回來存成附件，並即時更新氣泡。
+
 ### iPhone 加入主畫面
 Safari 開你的 MuseHub 網址（例如 `https://musehub.example.com`）→ 分享 → **加入主畫面**。
 之後從主畫面開啟就是全螢幕 App（有離線殼層，登入狀態會保留）。
@@ -167,6 +193,10 @@ Safari 開你的 MuseHub 網址（例如 `https://musehub.example.com`）→ 分
 | `MUSE_QUIET_SECONDS` | `6` | 回覆安靜多久視為完成（秒） |
 | `HUB_HISTORY_LIMIT` | `50` | 送給模型的最後訊息數 |
 | `HUB_MAX_REPLIES` | `20` | 一則發言最多觸發幾個機器人（`@all`／自動討論不受此限，固定跑完 2 輪） |
+| `HUB_MAX_UPLOAD_MB` | `25` | 單一附件的上限（MB）；前端的提示與伺服器檢查共用這個值 |
+| `HUB_UPLOAD_DIR` | `<DB 目錄>/uploads` | 附件存放位置（Docker 下是 `/data/uploads`） |
+| `MUSE_MEDIA_TIMEOUT` | `120` | 等 Muse 產生圖片／影片的背景監看秒數 |
+| `MUSE_MEDIA_IDLE` | `25` | 收到最後一個生成檔案後再等幾秒就收工 |
 | `MUSE_LOGIN_TTL` | `300` | Email 自動登入的驗證碼視窗可閒置幾秒（逾時自動關閉） |
 | `HUB_PUBLIC_URL` | — | 對外網址；`https://` 開頭會讓 cookie 加上 Secure |
 | `HUB_ALLOW_NO_PASSWORD` | `0` | 只供本機測試，不建議在公開主機使用 |
@@ -255,7 +285,7 @@ app/
   muse/browser_login.py  無頭 Chromium Email／密碼登入 → 自動抓 Cookie
   providers/         muse / openai 相容 / gemini / demo
   static/            單頁前端（HTML/CSS/JS）＋ PWA
-tests/               154 個自動化測試
+tests/               174 個自動化測試（另含 1 個需真實 Chromium 的手機畫面測試）
 ```
 
 ---

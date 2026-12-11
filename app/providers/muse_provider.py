@@ -9,9 +9,14 @@ and emit the growing text as deltas so the UI shows a live reply.
 from __future__ import annotations
 
 import asyncio
-import threading
+import base64
+import mimetypes
+import re
 import time
+import uuid
+from pathlib import Path
 
+from ..attachments import safe_filename
 from ..muse import protocol
 from ..muse.cookies import CookieParseError, mask, parse_cookies
 from ..muse.errors import (
@@ -69,6 +74,24 @@ class MuseAccount:
             gw = await self._connect()
             await asyncio.wait_for(asyncio.to_thread(gw._open, "chat.stream", body=body), 30)
 
+    async def download(self, ref, *, timeout: float = 300.0) -> bytes:
+        """Fetch a workspace file through the Noise tunnel (not plain TLS)."""
+        async with self._lock:
+            gw = await self._connect()
+            return await asyncio.wait_for(
+                asyncio.to_thread(gw.download_file, ref, timeout=timeout), timeout + 10)
+
+    async def write_file(self, path: str, data: bytes) -> dict:
+        """Write bytes into the account's VM workspace via POST /fs/write."""
+        body = {
+            "path": path,
+            "data_base64": base64.b64encode(data).decode("ascii"),
+            "overwrite": True,
+            "append": False,
+            "create_parent": True,
+        }
+        return await self.call("fs.write", body=body, timeout=120)
+
     async def _drop(self) -> None:
         gw, self.gw = self.gw, None
         if gw is not None:
@@ -109,6 +132,70 @@ def collect_replies(events: list[dict], baseline: int) -> list[tuple[int, str, b
     return [known[k] for k in sorted(known, key=lambda k: known[k][0])]
 
 
+_SANDBOX_RE = re.compile(r"sandbox://[^\s)\]\"'>]+")
+
+
+def event_resources(ev: dict) -> list[dict]:
+    """Downloadable files referenced by one Muse history event.
+
+    Generated media arrives as ``payload.data.images[] / videos[] / files[]``
+    entries with a ``sandbox://workspace/...`` path (or a media URL), or as a
+    ``sandbox://`` link in ``fallback_text``. ``delta.presentation`` events use
+    the same resources. The shape follows nikships/muse-cli's event_resources.
+    """
+    payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+    if payload.get("role") == "user":
+        return []
+    found: dict[str, dict] = {}
+
+    def add(item, kind: str) -> None:
+        if isinstance(item, str):
+            item = {"path": item}
+        if not isinstance(item, dict):
+            return
+        path = item.get("path") or (item.get("variants") or {}).get("original") or ""
+        if not path or not (path.startswith("sandbox://") or "/media/raw/" in path):
+            return
+        if item.get("missing"):
+            return
+        row = found.setdefault(path, {"path": path, "kind": kind})
+        row.setdefault("kind", kind)
+        for key in ("mime", "byte_len", "label", "filename"):
+            if item.get(key) is not None and row.get(key) is None:
+                row[key] = item[key]
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    for key, value in data.items():
+        if isinstance(value, list):
+            for item in value:
+                add(item, key.rstrip("s"))
+        elif isinstance(value, dict) and value.get("path"):
+            add(value, key)
+    for source in (ev.get("resources"), payload.get("resources")):
+        for item in source or []:
+            add(item, "resource")
+    for text in (payload.get("fallback_text"), data.get("fallback_text"),
+                 payload.get("display_text"), payload.get("content")):
+        if isinstance(text, str):
+            for link in _SANDBOX_RE.findall(text):
+                add(link, "link")
+    return list(found.values())
+
+
+def resource_name(res: dict, path: str) -> str:
+    name = res.get("label") or res.get("filename")
+    if not name:
+        name = Path(path.split("?", 1)[0].rstrip("/")).name or "muse-output"
+    return safe_filename(name, fallback="muse-output")
+
+
+def resource_mime(res: dict, name: str) -> str:
+    mime = res.get("mime") or ""
+    if mime:
+        return mime
+    return mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+
 class MuseProvider(BaseProvider):
     kind = "muse"
 
@@ -116,6 +203,7 @@ class MuseProvider(BaseProvider):
         super().__init__(bot, settings)
         self.account = MuseAccount(bot, settings)
         self._session_mode = bot.get("muse_session_mode") or "per_room"
+        self._media_tasks: set[asyncio.Task] = set()
 
     async def _prepare(self) -> None:
         raw = self.bot.get("secret") or ""
@@ -128,6 +216,9 @@ class MuseProvider(BaseProvider):
             raise ProviderError(str(exc), kind="auth") from exc
 
     async def aclose(self) -> None:
+        for task in list(self._media_tasks):
+            task.cancel()
+        self._media_tasks.clear()
         await self.account.close()
 
     # -- test --------------------------------------------------------------
@@ -211,14 +302,118 @@ class MuseProvider(BaseProvider):
             await ctx.save_session(sid)
         return sid or None
 
+    # -- attachments -------------------------------------------------------
+    async def _prepare_items(self, ctx: ReplyContext) -> list[dict]:
+        """Build chat.stream items: images inline, files in the VM workspace.
+
+        Muse's web client sends image attachments inline as base64
+        (``type=image``, ``mime_type``, ``data_base64``, ``filename``); larger
+        images and documents go into the workspace via POST /fs/write and are
+        referenced with the same ``[image|file:<mime> workspace/<path>]``
+        notation the web app itself writes into message text.
+        """
+        items: list[dict] = []
+        notes: list[str] = []
+        for att in ctx.attachments or []:
+            local = att.get("path")
+            name = att.get("name") or "附件"
+            if not local:
+                continue
+            try:
+                data = Path(local).read_bytes()
+            except OSError:
+                notes.append(f"（{name} 讀取失敗）")
+                continue
+            mime = att.get("mime") or (mimetypes.guess_type(name)[0]
+                                       or "application/octet-stream")
+            kind = att.get("kind") or "file"
+            if kind == "image" and len(data) <= 3_500_000:
+                items.append({"type": "image", "mime_type": mime,
+                              "data_base64": base64.b64encode(data).decode("ascii"),
+                              "filename": name})
+                notes.append(f"（附上圖片：{name}）")
+                continue
+            remote = f"workspace/uploads/{uuid.uuid4().hex[:8]}-{safe_filename(name)}"
+            try:
+                await self.account.write_file(remote, data)
+            except MuseError as exc:
+                notes.append(f"（{name} 無法寫入 Muse VM：{exc}）")
+                continue
+            tag = "image" if kind == "image" else "file"
+            notes.append(f"[{tag}:{mime} {remote}]")
+            notes.append(f"（{name} 已放到 {remote}，請直接讀取這個檔案）")
+        text = ctx.transcript
+        if notes:
+            text += "\n\n[本次附上的附件]\n" + "\n".join(notes)
+        items.append({"type": "text", "text": text})
+        return items
+
+    def _spawn_media_watch(self, ctx: ReplyContext, session_id: str | None,
+                           baseline: int) -> None:
+        timeout = float(getattr(self.settings, "muse_media_timeout", 0) or 0)
+        if timeout <= 0 or not ctx.add_attachment:
+            return
+        task = asyncio.create_task(self._watch_media(ctx, session_id, baseline, timeout))
+        self._media_tasks.add(task)
+        task.add_done_callback(self._media_tasks.discard)
+
+    async def _watch_media(self, ctx: ReplyContext, session_id: str | None,
+                           baseline: int, timeout: float) -> None:
+        """Collect generated images/files that arrive after the text reply.
+
+        Muse delivers generated media as a separate assistant event about 20 s
+        after the text, so the reply must not wait for it; this task polls the
+        history in the background and hands each new file to the hub.
+        """
+        deadline = time.monotonic() + timeout
+        idle = float(getattr(self.settings, "muse_media_idle", 25.0) or 25.0)
+        idle_deadline: float | None = None
+        seen: set[str] = set()
+        interval = max(0.5, float(self.settings.muse_poll_interval or 1.5) * 2)
+        while time.monotonic() < deadline:
+            if ctx.cancelled():
+                return
+            if idle_deadline and time.monotonic() >= idle_deadline:
+                return
+            await asyncio.sleep(interval)
+            try:
+                events = await self._history(session_id, 50)
+            except MuseError:
+                continue
+            new: list[dict] = []
+            for ev in events:
+                if int(ev.get("seq") or 0) <= baseline:
+                    continue
+                if ev.get("event_name") not in ("message.assistant", "delta.presentation"):
+                    continue
+                for res in event_resources(ev):
+                    if res["path"] not in seen:
+                        new.append(res)
+            for res in new:
+                seen.add(res["path"])
+                name = resource_name(res, res["path"])
+                mime = resource_mime(res, name)
+                try:
+                    data = await self.account.download(res["path"])
+                except MuseError:
+                    continue
+                if not data:
+                    continue
+                saved = await ctx.emit_attachment(data, name, mime)
+                if saved:
+                    idle_deadline = time.monotonic() + idle
+            if new and idle_deadline is None:
+                idle_deadline = time.monotonic() + idle
+
     # -- streaming reply ---------------------------------------------------
     async def stream(self, ctx: ReplyContext):
         await self._prepare()
         session_id = await self._ensure_session(ctx)
         body_base = {"node_id": self.bot.get("node_id") or "", "capabilities": {}}
+        items = await self._prepare_items(ctx)
 
         def body_for(sid: str | None) -> dict:
-            body = {"items": [{"type": "text", "text": ctx.transcript}], **body_base}
+            body = {"items": items, **body_base}
             if sid:
                 body["session_id"] = sid
             return body
@@ -255,6 +450,7 @@ class MuseProvider(BaseProvider):
             replies = collect_replies(events, baseline)
             if not replies:
                 if got_any and time.monotonic() - last_change >= quiet:
+                    self._spawn_media_watch(ctx, session_id, baseline)
                     return
                 continue
             full = "\n\n".join(text for _seq, text, _final in replies).strip()
@@ -273,7 +469,9 @@ class MuseProvider(BaseProvider):
             elif got_any:
                 needed = 2.0 if final_flag else quiet
                 if time.monotonic() - last_change >= needed:
+                    self._spawn_media_watch(ctx, session_id, baseline)
                     return
+        self._spawn_media_watch(ctx, session_id, baseline)
         if not emitted:
             raise MuseTimeoutError(
                 f"Muse 在 {self.settings.muse_reply_timeout:.0f} 秒內沒有回覆，"

@@ -19,6 +19,7 @@ import re
 import time
 from typing import Iterable
 
+from .attachments import AttachmentStore, public_attachment
 from .config import Settings as HubSettings
 from .db import now_iso
 from .providers.base import ProviderError, ReplyContext
@@ -183,9 +184,17 @@ def build_prompt(*, room: dict, members: list[dict], bot: dict, user_name: str,
         else:
             continue
         text = (m["text"] or "").strip()
-        if not text:
+        atts = m.get("attachments") or []
+        labels = []
+        for a in atts:
+            name = a.get("name") or a.get("filename") or "附件"
+            tag = "附帶圖片" if (a.get("kind") == "image") else "附帶檔案"
+            labels.append(f"[{tag}: {name}]")
+        note = (" " + " ".join(labels)) if labels else ""
+        if not text and not note:
             continue
-        line = f"[{label}]: {text}"
+        base = text if text else "（附件）"
+        line = f"[{label}]: {base}{note}"
         body_lines.append(line)
         structured.append({"role": role, "content": line})
         last_sender_type = m["sender_type"]
@@ -203,12 +212,13 @@ def build_prompt(*, room: dict, members: list[dict], bot: dict, user_name: str,
 
 class Hub:
     def __init__(self, db, settings: HubSettings, registry: ProviderRegistry,
-                 bus: EventBus, security: Security):
+                 bus: EventBus, security: Security, store: AttachmentStore | None = None):
         self.db = db
         self.settings = settings
         self.registry = registry
         self.bus = bus
         self.security = security
+        self.store = store or AttachmentStore(settings.upload_dir)
         self._locks: dict[str, asyncio.Lock] = {}
         self._stop: set[str] = set()
         self._tasks: set[asyncio.Task] = set()
@@ -256,10 +266,40 @@ class Hub:
     def clear_stop(self, room_id: str) -> None:
         self._stop.discard(room_id)
 
+    # -- attachments -------------------------------------------------------
+    def full_attachments(self, atts: list[dict]) -> list[dict]:
+        """Add the local path a provider needs to the public metadata."""
+        out = []
+        for a in atts or []:
+            row = self.db.get_attachment(a.get("id") or "")
+            if not row:
+                continue
+            item = public_attachment(row)
+            try:
+                item["path"] = str(self.store.resolve(row["path"]))
+            except Exception:
+                continue
+            out.append(item)
+        return out
+
+    def _save_bot_attachment(self, data: bytes, filename: str, mime: str = "",
+                             kind: str | None = None) -> dict | None:
+        try:
+            saved = self.store.save_bytes(data, filename, mime, origin="bot")
+            row = self.db.add_attachment(
+                att_id=saved["id"], kind=saved["kind"], filename=saved["filename"],
+                mime=saved["mime"], size=saved["size"], path=saved["path"],
+                sha256=saved.get("sha256") or "", origin="bot")
+        except Exception:
+            return None
+        return public_attachment(row) if row else None
+
     # -- user message ------------------------------------------------------
-    def add_user_message(self, room_id: str, text: str) -> dict:
+    def add_user_message(self, room_id: str, text: str,
+                         attachments: list[dict] | None = None) -> dict:
         msg = self.db.add_message(room_id=room_id, sender_type="user",
-                                  sender_name=self.settings.user_name, text=text)
+                                  sender_name=self.settings.user_name, text=text,
+                                  attachments=attachments or [])
         self._publish_message(msg, "message.created")
         room = self.db.get_room(room_id)
         if room:
@@ -317,12 +357,30 @@ class Hub:
         _system, transcript, structured = build_prompt(
             room=room, members=members, bot=bot, user_name=self.settings.user_name,
             history=history)
+        async def add_attachment(*, data: bytes, filename: str, mime: str = "",
+                                 kind: str | None = None) -> dict | None:
+            public = await asyncio.to_thread(
+                self._save_bot_attachment, data, filename, mime, kind)
+            if not public:
+                return None
+            current = self.db.get_message(handle["id"])
+            atts = list((current or {}).get("attachments") or [])
+            if not any(a.get("id") == public["id"] for a in atts):
+                atts.append(public)
+            updated = self.db.update_message(handle["id"], attachments=atts)
+            if updated:
+                self._publish_message(updated)
+            return public
+
         ctx = ReplyContext(bot=bot_full, room=room, user_name=self.settings.user_name,
                            system_prompt=_system, transcript=transcript,
                            messages=structured, session_id=sent_session,
                            save_session=save_session,
                            cancel_check=lambda: room["id"] in self._stop,
-                           on_status=on_status)
+                           on_status=on_status,
+                           attachments=self.full_attachments(
+                               user_msg.get("attachments") or []),
+                           add_attachment=add_attachment)
 
         text = ""
         last_flush = 0.0

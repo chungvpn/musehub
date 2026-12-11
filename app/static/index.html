@@ -11,7 +11,7 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-192.png">
-<link rel="stylesheet" href="/static/styles.css?v=1.2.3">
+<link rel="stylesheet" href="/static/styles.css?v=1.3.0">
 </head>
 <body>
 
@@ -84,7 +84,12 @@
                   title="全員自動討論 2 輪：每位成員依序發言兩次，第二輪會接續別人的觀點">💬 自動討論：關</button>
         </div>
         <div id="mention-pop" class="mention-pop hidden" role="listbox"></div>
+        <div id="attachment-tray" class="attachment-tray hidden" aria-label="待傳附件"></div>
         <div id="composer-row" class="composer-row">
+          <button type="button" class="icon-btn attach-btn" id="btn-attach"
+                  title="附上圖片或檔案" aria-label="附上圖片或檔案">📎</button>
+          <input type="file" id="file-input" multiple hidden
+                 accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,audio/*,.pdf,.txt,.md,.csv,.json,.zip,.docx,.xlsx,.pptx">
           <textarea id="composer-input" rows="1" placeholder="輸入訊息，@ 點名機器人…"
                     autocomplete="off" enterkeyhint="send"></textarea>
           <button type="button" class="icon-btn stop-btn" id="btn-stop" title="停止回覆" hidden>■</button>
@@ -152,7 +157,11 @@
   <div id="modal" class="modal" role="dialog" aria-modal="true"></div>
 </div>
 <div id="toast" class="toast hidden"></div>
+<div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+  <button class="lightbox-close" id="lightbox-close" aria-label="關閉">✕</button>
+  <img id="lightbox-img" alt="">
+</div>
 
-<script src="/static/app.js?v=1.2.3"></script>
+<script src="/static/app.js?v=1.3.0"></script>
 </body>
 </html>

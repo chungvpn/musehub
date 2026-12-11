@@ -1,8 +1,9 @@
-"""Composer layout contract (v1.2.3).
+"""Composer layout contract (v1.3.0).
 
-The phone composer must be: one compact toolbar row (the 自動討論 pill), then a
-single non-wrapping row holding [textarea][stop][send]. The standalone @all
-button was removed; @all lives in the @ mention popup only.
+The phone composer must be: one compact toolbar row (the 自動討論 pill), the
+attachment tray, then a single non-wrapping row holding [attach][textarea]
+[stop][send]. The standalone @all button was removed; @all lives in the @
+mention popup only.
 
 These are static-asset assertions (no browser): they pin the structure and the
 CSS that produced the broken 390px layout (textarea width:100% plus a separate
@@ -46,7 +47,8 @@ def test_textarea_stop_and_send_share_one_row(auth_client):
     assert 'id="composer-input"' in inner
     assert 'id="btn-stop"' in inner
     assert 'id="btn-send"' in inner
-    # Order on screen: input, then stop, then send (both pinned to the right).
+    # Attach sits on the left, then input, stop and send pinned right.
+    assert inner.index('id="btn-attach"') < inner.index('id="composer-input"')
     assert inner.index('id="composer-input"') < inner.index('id="btn-stop"') < inner.index('id="btn-send"')
     # The discussion pill stays above, outside the input row.
     tools = re.search(r'<div id="composer-tools"[^>]*>(.*?)</div>', html, re.S)
@@ -70,11 +72,23 @@ def test_composer_css_never_wraps_and_input_can_shrink(auth_client):
     assert "flex: 0 0 auto" in re.search(r"\.composer-row \.send-btn \{(.*?)\}", css, re.S).group(1)
 
 
+def test_attachment_controls_are_present(auth_client):
+    html = _html(auth_client)
+    assert 'id="btn-attach"' in html
+    assert 'id="attachment-tray"' in html
+    assert 'id="lightbox"' in html
+    assert 'type="file" id="file-input" multiple' in html
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+    assert "/api/uploads" in js
+    assert "addEventListener('paste'" in js
+    assert "attachment_ids" in js
+
+
 def test_assets_are_versioned_for_the_new_release(auth_client):
     html = _html(auth_client)
-    assert "/static/styles.css?v=1.2.3" in html
-    assert "/static/app.js?v=1.2.3" in html
+    assert "/static/styles.css?v=1.3.0" in html
+    assert "/static/app.js?v=1.3.0" in html
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert "musehub-v6" in sw
-    assert "/static/app.js?v=1.2.3" in sw
-    assert "/static/styles.css?v=1.2.3" in sw
+    assert "musehub-v7" in sw
+    assert "/static/app.js?v=1.3.0" in sw
+    assert "/static/styles.css?v=1.3.0" in sw

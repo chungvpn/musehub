@@ -62,7 +62,38 @@ ROUTES: dict[str, dict] = {
     "session.list": {"http": "GET", "path": "/api/session/list"},
     "node.list": {"http": "POST", "path": "/api/nodes/list"},
     "vm.health": {"http": "GET", "path": "/health"},
+    # Workspace files. /fs/write is verified against the web client by
+    # minhquan130599/MuseAI-API (data_base64 + overwrite/append/create_parent).
+    "fs.write": {"http": "POST", "path": "/fs/write"},
+    "fs.stat": {"http": "POST", "path": "/fs/stat"},
+    "fs.delete": {"http": "POST", "path": "/fs/delete"},
+    "fs.rename": {"http": "POST", "path": "/fs/rename"},
 }
+
+# Agent output is served from raw paths on the VM. These are not in the route
+# table; muse-cli's Gateway.download_file() sends the raw path the same way.
+MEDIA_RAW_PATH = "/media/raw/"
+
+
+def media_path(ref: str | dict) -> str:
+    """Map a sandbox:// path, media URL or resource dict to /media/raw/..."""
+    if isinstance(ref, dict):
+        ref = ((ref.get("variants") or {}).get("original")
+               or ref.get("path") or ref.get("url") or "")
+    value = str(ref or "").strip()
+    if value.startswith("sandbox://"):
+        rel = value[len("sandbox://"):]
+    elif value.startswith(("https://", "http://")):
+        rel = urllib.parse.urlsplit(value).path
+    else:
+        rel = value
+    rel = rel.lstrip("/")
+    if rel.startswith("media/raw/"):
+        rel = rel[len("media/raw/"):]
+    rel = urllib.parse.unquote(rel)
+    if not rel or ".." in rel.split("/"):
+        raise MuseError(f"不正確的 VM 檔案路徑：{value[:80]}")
+    return MEDIA_RAW_PATH + urllib.parse.quote(rel, safe="/")
 
 
 def _headers(cookies: str, access_token: str | None = None) -> dict:
@@ -447,6 +478,18 @@ class Gateway:
             return data["result"]
         return data
 
+    def download_file(self, ref, *, timeout: float = 300.0) -> bytes:
+        """Return the bytes of a file the agent wrote to its workspace.
+
+        ``ref`` may be ``sandbox://workspace/...``, a media URL on the VM, a
+        bare ``/media/raw/...`` path or a resource dict. The web app loads the
+        same path with GET /media/raw/<p>; the request rides the Noise tunnel
+        because plain TLS to the per-VM host is reset at the edge.
+        """
+        path = media_path(ref)
+        route = {"http": "GET", "path": path}
+        return self.request("media.raw", timeout=timeout, route=route)
+
     def close(self) -> None:
         try:
             self.ws.close()
@@ -455,6 +498,8 @@ class Gateway:
 
 
 def _friendly_status(method: str, status: int, payload: str) -> str:
+    if method == "media.raw" and status == 404:
+        return "Muse VM 上找不到這個檔案（可能已被刪除）。"
     if status == 401:
         return "Muse 帳號驗證失效，請重新貼上 Cookie。"
     if status == 404:

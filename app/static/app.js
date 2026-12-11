@@ -24,6 +24,8 @@
     discussPrev: new Map(), // roomId -> auto_mode before the discuss toggle was switched on
     settingsOpen: false,
     modalCleanup: null,
+    pending: [],            // attachments waiting to be sent
+    maxUploadBytes: 25 * 1024 * 1024,
   };
 
   const KIND_LABEL = { muse: 'Muse', openai: 'OpenAI 相容', gemini: 'Gemini', demo: '測試' };
@@ -32,6 +34,9 @@
     ok: '正常', error: '錯誤', auth: '需要重新登入', unknown: '未測試',
     unconfigured: '未設定', unavailable: '暫時無法使用', timeout: '逾時', gateway: '通道錯誤',
   };
+  const IMAGE_KINDS = new Set(['image']);
+  const VIDEO_KINDS = new Set(['video']);
+  const AUDIO_KINDS = new Set(['audio']);
 
   /* ---------------- API ---------------- */
   async function api(path, { method = 'GET', body, silent = false, sessionExpiry = true } = {}) {
@@ -65,6 +70,25 @@
       throw err;
     }
     return data;
+  }
+
+  async function uploadAttachment(file) {
+    const form = new FormData();
+    form.append('file', file, file.name || 'file');
+    let res;
+    try {
+      res = await fetch('/api/uploads', {
+        method: 'POST', headers: { 'X-MuseHub': '1' }, body: form, credentials: 'same-origin',
+      });
+    } catch (err) {
+      throw new Error('連線失敗，請確認網路。');
+    }
+    if (res.status === 401) { showLogin(); throw new Error('需要登入'); }
+    const text = await res.text();
+    let data = null;
+    if (text) { try { data = JSON.parse(text); } catch (_) { data = { detail: text }; } }
+    if (!res.ok) throw new Error((data && data.detail) || `上傳失敗（HTTP ${res.status}）`);
+    return data.attachment;
   }
 
   function toast(message, ms = 2800) {
@@ -117,6 +141,7 @@
   });
 
   async function enterApp() {
+    if (state.me && state.me.max_upload_bytes) state.maxUploadBytes = state.me.max_upload_bytes;
     $('#login-screen').classList.add('hidden');
     $('#app').classList.remove('hidden');
     await refreshBots();
@@ -293,7 +318,11 @@
       const preview = el('div', 'room-preview');
       const typingNames = typingNamesFor(room.id);
       if (typingNames.length) preview.textContent = `${typingNames.join('、')} 正在回覆…`;
-      else if (last) preview.textContent = `${last.sender_type === 'user' ? '你：' : ''}${(last.text || '').replace(/\s+/g, ' ').slice(0, 60)}`;
+      else if (last) {
+        const hasAtt = (last.attachments || []).length;
+        const label = last.text || (hasAtt ? `📎 ${last.attachments.length} 個附件` : '');
+        preview.textContent = `${last.sender_type === 'user' ? '你：' : ''}${label.replace(/\s+/g, ' ').slice(0, 60)}`;
+      }
       else preview.textContent = room.kind === 'group' ? [...new Set((room.members || []).map((b) => b && b.name))].join('、') || '沒有成員' : '新對話';
       meta.appendChild(preview);
       item.appendChild(meta);
@@ -336,9 +365,9 @@
     try {
       const data = await api(`/api/rooms/${state.room.id}/messages?limit=80`, { silent: true });
       const incoming = data.messages || [];
+      const sig = (m) => `${m.id}|${m.text}|${m.status}|${JSON.stringify(m.attachments || [])}`;
       const changed = incoming.length !== state.messages.length
-        || incoming.some((m, i) => !state.messages[i] || state.messages[i].id !== m.id
-          || state.messages[i].text !== m.text || state.messages[i].status !== m.status);
+        || incoming.some((m, i) => !state.messages[i] || sig(state.messages[i]) !== sig(m));
       if (changed) { state.messages = incoming; renderMessages(); }
     } catch (_) {}
   }
@@ -475,12 +504,14 @@
       wrap.appendChild(sp);
     }
     const bubble = el('div', 'bubble');
-    if (m.status === 'thinking' && !m.text) {
+    const atts = Array.isArray(m.attachments) ? m.attachments : [];
+    if (m.status === 'thinking' && !m.text && !atts.length) {
       const dots = el('span', 'thinking');
       dots.appendChild(el('i')); dots.appendChild(el('i')); dots.appendChild(el('i'));
       bubble.appendChild(dots);
     } else {
-      bubble.appendChild(renderRich(m.text || ''));
+      if (atts.length) bubble.appendChild(attachmentNodes(atts));
+      if (m.text) bubble.appendChild(renderRich(m.text));
     }
     if (m.status === 'error' || m.status === 'cancelled') {
       bubble.classList.add('error');
@@ -495,6 +526,90 @@
     row.appendChild(wrap);
     return row;
   }
+
+  /* ---------------- attachments ---------------- */
+  function formatBytes(n) {
+    const size = Number(n) || 0;
+    if (size < 1024) return `${size} B`;
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(0)} KB`;
+    return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function fileIcon(mime, kind) {
+    if (kind === 'image') return '🖼';
+    if (kind === 'video') return '🎬';
+    if (kind === 'audio') return '🎵';
+    if (mime === 'application/pdf') return '📕';
+    if (mime === 'application/zip') return '🗜';
+    if (mime.startsWith('text/') || mime === 'application/json') return '📄';
+    return '📎';
+  }
+
+  function attachmentNodes(atts) {
+    const box = el('div', 'attachments');
+    const images = atts.filter((a) => IMAGE_KINDS.has(a.kind) || (a.mime || '').startsWith('image/'));
+    const others = atts.filter((a) => !images.includes(a));
+    if (images.length) {
+      const grid = el('div', 'att-grid');
+      images.forEach((a) => {
+        const btn = el('button', 'att-image');
+        btn.type = 'button';
+        btn.title = a.name || a.filename || '圖片';
+        const img = el('img');
+        img.loading = 'lazy';
+        img.alt = a.name || a.filename || '圖片';
+        img.src = a.url;
+        btn.appendChild(img);
+        btn.addEventListener('click', () => openLightbox(a.url, img.alt));
+        grid.appendChild(btn);
+      });
+      box.appendChild(grid);
+    }
+    others.forEach((a) => {
+      const kind = a.kind || 'file';
+      if (VIDEO_KINDS.has(kind) || (a.mime || '').startsWith('video/')) {
+        const v = el('video', 'att-video');
+        v.controls = true;
+        v.preload = 'metadata';
+        v.src = a.url;
+        box.appendChild(v);
+      } else if (AUDIO_KINDS.has(kind) || (a.mime || '').startsWith('audio/')) {
+        const au = el('audio', 'att-audio');
+        au.controls = true;
+        au.preload = 'metadata';
+        au.src = a.url;
+        box.appendChild(au);
+      } else {
+        const link = el('a', 'att-file');
+        link.href = a.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.title = `${a.name || a.filename || '檔案'}（${formatBytes(a.size)}）`;
+        link.appendChild(el('span', 'att-file-icon', fileIcon(a.mime || '', kind)));
+        const meta = el('span', 'att-file-meta');
+        meta.appendChild(el('span', 'att-file-name', a.name || a.filename || '檔案'));
+        meta.appendChild(el('span', 'att-file-size', formatBytes(a.size)));
+        link.appendChild(meta);
+        box.appendChild(link);
+      }
+    });
+    return box;
+  }
+
+  function openLightbox(url, alt) {
+    const box = $('#lightbox');
+    const img = $('#lightbox-img');
+    img.src = url;
+    img.alt = alt || '';
+    box.classList.remove('hidden');
+  }
+  function closeLightbox() {
+    $('#lightbox').classList.add('hidden');
+    $('#lightbox-img').removeAttribute('src');
+  }
+  $('#lightbox').addEventListener('click', (ev) => {
+    if (ev.target === $('#lightbox') || ev.target.id === 'lightbox-close') closeLightbox();
+  });
 
   /* Minimal, safe rich text: escape everything, then code/bold/links. */
   function escapeHtml(s) {
@@ -526,22 +641,106 @@
     return t.value;
   }
 
+  /* ---------------- pending attachments ---------------- */
+  function addFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    if (!state.room) { toast('請先選擇一個對話'); return; }
+    files.forEach((file) => {
+      if (file.size > state.maxUploadBytes) {
+        toast(`${file.name} 超過 ${formatBytes(state.maxUploadBytes)} 上限`, 4000);
+        return;
+      }
+      const item = {
+        key: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        file, name: file.name || 'file', size: file.size,
+        mime: file.type || '', status: 'uploading', attachment: null,
+        previewUrl: (file.type || '').startsWith('image/') ? URL.createObjectURL(file) : '',
+      };
+      state.pending.push(item);
+    });
+    renderTray();
+    state.pending.filter((p) => p.status === 'uploading' && !p.started).forEach(runUpload);
+  }
+
+  async function runUpload(item) {
+    item.started = true;
+    try {
+      const att = await uploadAttachment(item.file);
+      item.attachment = att;
+      item.status = 'ready';
+      item.mime = att.mime || item.mime;
+    } catch (err) {
+      item.status = 'failed';
+      item.error = err.message || '上傳失敗';
+      toast(item.error, 4000);
+    }
+    renderTray();
+  }
+
+  function removePending(key) {
+    const i = state.pending.findIndex((p) => p.key === key);
+    if (i < 0) return;
+    const [item] = state.pending.splice(i, 1);
+    if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    renderTray();
+  }
+
+  function clearPending() {
+    state.pending.forEach((p) => { if (p.previewUrl) URL.revokeObjectURL(p.previewUrl); });
+    state.pending = [];
+    renderTray();
+  }
+
+  function renderTray() {
+    const tray = $('#attachment-tray');
+    tray.textContent = '';
+    tray.classList.toggle('hidden', !state.pending.length);
+    state.pending.forEach((p) => {
+      const node = el('div', 'tray-item ' + p.status);
+      if (p.previewUrl) {
+        const img = el('img');
+        img.src = p.previewUrl;
+        img.alt = p.name;
+        node.appendChild(img);
+      } else {
+        node.appendChild(el('span', 'tray-icon', fileIcon(p.mime, p.mime.startsWith('image/') ? 'image' : 'file')));
+      }
+      node.appendChild(el('span', 'tray-name', p.name));
+      const rm = el('button', 'tray-remove', '×');
+      rm.type = 'button';
+      rm.setAttribute('aria-label', `移除 ${p.name}`);
+      rm.addEventListener('click', () => removePending(p.key));
+      node.appendChild(rm);
+      tray.appendChild(node);
+    });
+  }
+
   async function sendMessage(ev) {
     if (ev) ev.preventDefault();
     const input = $('#composer-input');
     const text = input.value.trim();
-    if (!text || !state.room) return;
+    if (!state.room) return;
+    if (state.pending.some((p) => p.status === 'uploading')) {
+      toast('附件還在上傳中，請稍候。');
+      return;
+    }
+    const ready = state.pending.filter((p) => p.status === 'ready' && p.attachment);
+    if (!text && !ready.length) return;
+    const body = { text, attachment_ids: ready.map((p) => p.attachment.id) };
+    const sentText = text;
     input.value = '';
     autoGrow();
     hideMention();
     try {
-      const data = await api(`/api/rooms/${state.room.id}/messages`, { method: 'POST', body: { text } });
+      const data = await api(`/api/rooms/${state.room.id}/messages`, { method: 'POST', body });
       if (data.message && !state.messages.some((m) => m.id === data.message.id)) {
         state.messages.push(data.message);
         renderMessages(true);
       }
+      clearPending();
     } catch (_) {
-      input.value = text;
+      input.value = sentText;
     }
   }
 
@@ -575,6 +774,21 @@
     }
   });
   $('#composer').addEventListener('submit', sendMessage);
+  $('#btn-attach').addEventListener('click', () => $('#file-input').click());
+  $('#file-input').addEventListener('change', (ev) => {
+    addFiles(ev.target.files);
+    ev.target.value = '';
+  });
+  document.addEventListener('paste', (ev) => {
+    if (!state.room) return;
+    const files = Array.from((ev.clipboardData && ev.clipboardData.files) || []);
+    if (!files.length) return;
+    const inComposer = document.activeElement === input
+      || (ev.target && ev.target.closest && ev.target.closest('#chat-view'));
+    if (!inComposer) return;
+    ev.preventDefault();
+    addFiles(files);
+  });
 
   function mentionQuery() {
     const pos = input.selectionStart || 0;
@@ -1267,7 +1481,12 @@
     if (cleanup) { try { cleanup(); } catch (_) {} }
   }
   $('#modal-backdrop').addEventListener('click', (ev) => { if (ev.target === $('#modal-backdrop')) closeModal(); });
-  document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { closeModal(); hideMention(); } });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    if (!$('#lightbox').classList.contains('hidden')) { closeLightbox(); return; }
+    closeModal();
+    hideMention();
+  });
 
   /* ---------------- misc UI ---------------- */
   function shortTime(iso) {

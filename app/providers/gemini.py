@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+from pathlib import Path
 
 import httpx
 
@@ -11,17 +13,49 @@ from .textutil import error_message_from_body, friendly_http_error
 
 DEFAULT_BASE = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_MODEL = "gemini-2.5-flash"
+MAX_INLINE_BYTES = 15 * 1024 * 1024
+TEXT_MIMES = ("text/", "application/json", "text/markdown")
 
 
 def _base(base_url: str) -> str:
     return (base_url or DEFAULT_BASE).strip().rstrip("/")
 
 
-def _contents(messages: list[dict]) -> list[dict]:
+def _attachment_parts(attachments: list[dict]) -> list[dict]:
+    parts: list[dict] = []
+    for att in attachments or []:
+        path = att.get("path")
+        if not path:
+            continue
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            continue
+        mime = att.get("mime") or "application/octet-stream"
+        name = att.get("name") or "附件"
+        if len(data) > MAX_INLINE_BYTES:
+            parts.append({"text": f"（附件 {name} 太大，未內嵌）"})
+        elif att.get("kind") == "image" or mime == "application/pdf":
+            parts.append({"inline_data": {"mime_type": mime,
+                                          "data": base64.b64encode(data).decode("ascii")}})
+        elif mime.startswith(TEXT_MIMES):
+            text = data.decode("utf-8", "replace")[:12000]
+            parts.append({"text": f"[附件 {name}]\n{text}"})
+        else:
+            parts.append({"text": f"（附件 {name}，{mime}，未內嵌）"})
+    return parts
+
+
+def _contents(messages: list[dict], attachments: list[dict] | None = None) -> list[dict]:
     out = []
-    for m in messages:
+    last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"),
+                    default=-1)
+    for i, m in enumerate(messages):
         role = "model" if m["role"] == "assistant" else "user"
-        out.append({"role": role, "parts": [{"text": m["content"]}]})
+        parts: list[dict] = [{"text": m["content"]}] if m["content"] else []
+        if i == last_user and attachments:
+            parts.extend(_attachment_parts(attachments))
+        out.append({"role": role, "parts": parts or [{"text": ""}]})
     return out
 
 
@@ -67,7 +101,7 @@ class GeminiProvider(BaseProvider):
     async def stream(self, ctx: ReplyContext):
         if not self.api_key:
             raise ProviderError("還沒填 Gemini API Key。", kind="auth")
-        body: dict = {"contents": _contents(ctx.messages)}
+        body: dict = {"contents": _contents(ctx.messages, ctx.attachments)}
         if ctx.system_prompt:
             body["systemInstruction"] = {"parts": [{"text": ctx.system_prompt}]}
         url = (f"{self.base_url}/models/{self.model}:streamGenerateContent"
@@ -102,6 +136,17 @@ class GeminiProvider(BaseProvider):
                                 text = part.get("text")
                                 if isinstance(text, str) and text:
                                     yield text
+                                inline = part.get("inlineData") or part.get("inline_data")
+                                if isinstance(inline, dict) and inline.get("data"):
+                                    mime = inline.get("mimeType") or inline.get("mime_type") \
+                                        or "image/png"
+                                    ext = {"image/png": ".png", "image/jpeg": ".jpg",
+                                           "image/webp": ".webp"}.get(mime, ".bin")
+                                    try:
+                                        raw = base64.b64decode(inline["data"])
+                                    except Exception:
+                                        continue
+                                    await ctx.emit_attachment(raw, f"generated{ext}", mime)
             except httpx.HTTPError as exc:
                 raise ProviderError(f"Gemini 連線中斷（{type(exc).__name__}）。",
                                     kind="network") from exc

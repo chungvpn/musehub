@@ -13,8 +13,10 @@ import pytest
 from app.config import Settings
 from app.muse import protocol
 from app.providers.base import ProviderError, ReplyContext
-from app.providers.muse_provider import MuseProvider
+from app.providers.muse_provider import MuseProvider, event_resources
 from tests.test_proto import FakeGatewayServer, FakeTransport
+
+PNG = (b"\x89PNG\r\n\x1a\n" + b"0" * 40)
 
 
 def mkevents(*, old=None, reply=""):
@@ -52,6 +54,8 @@ class ScriptedGateway:
             self.new_session_calls += 1
             return 200, {"ok": True, "result": {"session_id": f"sess-{self.new_session_calls}"}}
         if path.startswith("/session/rename"):
+            return 200, {"ok": True, "result": {}}
+        if path.startswith("/fs/write"):
             return 200, {"ok": True, "result": {}}
         if path.startswith("/chat/stream"):
             return 200, {"ok": True}
@@ -234,3 +238,156 @@ async def test_muse_test_connection_reports_vm(settings, monkeypatch):
     assert "連線成功" in result["detail"]
     assert "hatch_sess" in result["info"]["cookies"], "只回報 cookie 名稱，不回報值"
     assert "abc" not in result["info"]["cookies"]
+
+
+# -- attachments (v1.3.0) --------------------------------------------------
+def test_event_resources_reads_generated_media():
+    ev = {
+        "seq": 9, "event_name": "delta.presentation",
+        "payload": {
+            "role": "assistant",
+            "data": {"images": [{"path": "sandbox://workspace/out/pic.png",
+                                 "mime": "image/png", "byte_len": 36}],
+                     "videos": [{"variants": {"original":
+                                 "https://vm.metaaivm.com/media/raw/workspace/out/clip.mp4"},
+                                 "mime": "video/mp4"}]},
+            "fallback_text": "![pic](sandbox://workspace/out/pic.png)",
+        },
+    }
+    rows = event_resources(ev)
+    paths = {r["path"] for r in rows}
+    assert "sandbox://workspace/out/pic.png" in paths
+    assert any("/media/raw/workspace/out/clip.mp4" in p for p in paths)
+    assert all(r.get("mime") for r in rows)
+
+
+def test_event_resources_ignores_user_uploads():
+    ev = {"seq": 3, "event_name": "message.user",
+          "payload": {"role": "user",
+                      "metadata": {"attachments": [{"path": "workspace/my.png"}]}}}
+    assert event_resources(ev) == []
+
+
+@pytest.mark.asyncio
+async def test_muse_sends_images_inline_and_files_to_workspace(settings, monkeypatch, tmp_path):
+    script = ScriptedGateway()
+    server = FakeGatewayServer(responder=script)
+    server.start()
+    monkeypatch.setattr(protocol, "fetch_session_info", lambda cookies: {"vm_id": "vm-1"})
+    monkeypatch.setattr(protocol, "fetch_access_token", lambda cookies: "a")
+    monkeypatch.setattr(protocol, "fetch_hatch_token", lambda c, a, v: "h")
+    monkeypatch.setattr(protocol, "WebSocketTransport",
+                        lambda url, timeout=20: FakeTransport(server))
+
+    image = tmp_path / "cat.png"
+    image.write_bytes(PNG)
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4 test")
+    b = bot()
+    ctx = ReplyContext(bot=b, room={"id": "r", "kind": "direct", "name": "私人"},
+                       user_name="使用者", system_prompt="", transcript="[使用者]: 看這個",
+                       messages=[{"role": "user", "content": "[使用者]: 看這個"}],
+                       session_id=None,
+                       attachments=[
+                           {"id": "a1", "kind": "image", "name": "cat.png",
+                            "mime": "image/png", "path": str(image)},
+                           {"id": "a2", "kind": "file", "name": "doc.pdf",
+                            "mime": "application/pdf", "path": str(pdf)},
+                       ])
+    provider = MuseProvider(b, settings)
+    await collect(provider, ctx)
+    await provider.aclose()
+
+    stream_body = [x for x in script.bodies if "items" in x][0]
+    images = [i for i in stream_body["items"] if i.get("type") == "image"]
+    assert images and images[0]["mime_type"] == "image/png"
+    assert images[0]["data_base64"] == __import__("base64").b64encode(PNG).decode()
+    text = [i for i in stream_body["items"] if i.get("type") == "text"][0]["text"]
+    assert "[file:application/pdf workspace/uploads/" in text
+    assert "doc.pdf" in text
+
+    write = [x for x in script.bodies if x.get("path", "").startswith("workspace/uploads/")
+             and "data_base64" in x]
+    assert len(write) == 1
+    assert write[0]["path"].endswith("doc.pdf")
+    assert write[0]["overwrite"] is True and write[0]["create_parent"] is True
+
+
+@pytest.mark.asyncio
+async def test_muse_generated_image_is_downloaded_and_attached(monkeypatch, tmp_path):
+    settings = Settings(db_path=str(tmp_path / "m.db"), password="p", secret="s",
+                        muse_reply_timeout=3.0, muse_poll_interval=0.05,
+                        muse_quiet_seconds=0.15, muse_media_timeout=4.0,
+                        muse_media_idle=1.0)
+
+    class MediaGateway:
+        def __init__(self):
+            self.history_calls = 0
+            self.bodies = []
+
+        def __call__(self, path, body):
+            payload = {}
+            try:
+                payload = json.loads(body) if body else {}
+            except ValueError:
+                pass
+            self.bodies.append((path, payload))
+            if path.startswith("/media/raw/"):
+                return 200, PNG
+            if path.startswith("/session/start"):
+                return 200, {"ok": True, "result": {"session_id": "sess-1"}}
+            if path.startswith("/session/rename"):
+                return 200, {"ok": True, "result": {}}
+            if path.startswith("/chat/stream"):
+                return 200, {"ok": True}
+            if path.startswith("/chat/history"):
+                self.history_calls += 1
+                # The baseline read asks for limit=1 (a GET query string).
+                if "limit=1&" in path or path.endswith("limit=1"):
+                    return 200, {"ok": True, "result": {"chat_events": []}}
+                reply = {"seq": 6, "event_name": "message.assistant",
+                         "payload": {"display_text": "畫好了。", "message_id": "m1",
+                                     "status": "complete"}}
+                if self.history_calls < 3:
+                    return 200, {"ok": True, "result": {"chat_events": [reply]}}
+                media = {"seq": 9, "event_name": "delta.presentation",
+                         "payload": {"role": "assistant", "message_id": "m2",
+                                     "data": {"images": [{
+                                         "path": "sandbox://workspace/out/pic.png",
+                                         "mime": "image/png", "byte_len": len(PNG)}]}}}
+                return 200, {"ok": True, "result": {"chat_events": [reply, media]}}
+            return 404, {"error": "route not found"}
+
+    script = MediaGateway()
+    server = FakeGatewayServer(responder=script)
+    server.start()
+    monkeypatch.setattr(protocol, "fetch_session_info", lambda cookies: {"vm_id": "vm"})
+    monkeypatch.setattr(protocol, "fetch_access_token", lambda cookies: "a")
+    monkeypatch.setattr(protocol, "fetch_hatch_token", lambda c, a, v: "h")
+    monkeypatch.setattr(protocol, "WebSocketTransport",
+                        lambda url, timeout=20: FakeTransport(server))
+
+    saved = []
+
+    async def add_attachment(*, data, filename, mime="", kind=None):
+        saved.append((filename, mime, data))
+        return {"id": "gen", "name": filename, "mime": mime, "size": len(data)}
+
+    b = bot()
+    ctx = ReplyContext(bot=b, room={"id": "r", "kind": "direct", "name": "私人"},
+                       user_name="使用者", system_prompt="", transcript="[使用者]: 畫一隻猫",
+                       messages=[{"role": "user", "content": "[使用者]: 畫一隻猫"}],
+                       session_id=None, add_attachment=add_attachment)
+    provider = MuseProvider(b, settings)
+    text = await collect(provider, ctx)
+    assert text == "畫好了。"
+
+    for _ in range(80):
+        if saved:
+            break
+        await asyncio.sleep(0.05)
+    await provider.aclose()
+    assert saved and saved[0][0] == "pic.png" and saved[0][1] == "image/png"
+    assert saved[0][2] == PNG
+    assert any(path.startswith("/media/raw/workspace/out/pic.png")
+               for path, _ in script.bodies)

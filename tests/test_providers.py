@@ -20,13 +20,14 @@ def settings(tmp_path):
     return Settings(db_path=str(tmp_path / "x.db"), password="p", secret="s")
 
 
-def ctx(bot, messages=None):
+def ctx(bot, messages=None, attachments=None):
     return ReplyContext(bot=bot, room={"id": "r1", "kind": "group", "name": "測試群"},
                         user_name="使用者", system_prompt="系統提示",
                         transcript="[使用者]: 你好",
                         messages=messages or [
                             {"role": "user", "content": "[使用者]: 你好"},
-                        ])
+                        ],
+                        attachments=attachments or [])
 
 
 def openai_bot(**over):
@@ -194,6 +195,85 @@ def test_registry_caches_by_configuration(settings):
     assert p1 is p2
     changed = dict(bot, secret="sk-other")
     assert reg.get(changed) is not p1
+
+
+@pytest.mark.asyncio
+async def test_openai_inlines_images_and_text_files(settings, monkeypatch, tmp_path):
+    image = tmp_path / "cat.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 20)
+    note = tmp_path / "note.txt"
+    note.write_text("專案重點：先做上傳", encoding="utf-8")
+    captured = {}
+
+    def handler(request):
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, content=b'data: [DONE]\n\n')
+
+    patch_async_client(monkeypatch, openai_mod, httpx.MockTransport(handler))
+    bot = openai_bot()
+    atts = [
+        {"id": "a1", "kind": "image", "name": "cat.png", "mime": "image/png",
+         "path": str(image)},
+        {"id": "a2", "kind": "file", "name": "note.txt", "mime": "text/plain",
+         "path": str(note)},
+    ]
+    await drain(OpenAICompatProvider(bot, settings).stream(ctx(bot, attachments=atts)))
+    content = captured["body"]["messages"][-1]["content"]
+    assert isinstance(content, list)
+    assert any(b.get("type") == "image_url"
+               and b["image_url"]["url"].startswith("data:image/png;base64,")
+               for b in content)
+    assert any(b.get("type") == "text" and "專案重點：先做上傳" in b["text"]
+               for b in content)
+
+
+@pytest.mark.asyncio
+async def test_gemini_sends_inline_data_for_images_and_pdfs(settings, monkeypatch, tmp_path):
+    image = tmp_path / "cat.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 20)
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    captured = {}
+
+    def handler(request):
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, content=b"")
+
+    patch_async_client(monkeypatch, gemini_mod, httpx.MockTransport(handler))
+    bot = gemini_bot()
+    atts = [
+        {"id": "a1", "kind": "image", "name": "cat.png", "mime": "image/png",
+         "path": str(image)},
+        {"id": "a2", "kind": "file", "name": "doc.pdf", "mime": "application/pdf",
+         "path": str(pdf)},
+    ]
+    await drain(GeminiProvider(bot, settings).stream(ctx(bot, attachments=atts)))
+    parts = captured["body"]["contents"][-1]["parts"]
+    inline = [p["inline_data"] for p in parts if "inline_data" in p]
+    assert {i["mime_type"] for i in inline} == {"image/png", "application/pdf"}
+
+
+@pytest.mark.asyncio
+async def test_gemini_saves_generated_inline_image(settings, monkeypatch):
+    def handler(request):
+        sse = ('data: {"candidates":[{"content":{"parts":[{"text":"畫好了"},'
+               '{"inlineData":{"mimeType":"image/png","data":"aGVsbG8="}}]}}]}\n\n')
+        return httpx.Response(200, content=sse.encode("utf-8"))
+
+    patch_async_client(monkeypatch, gemini_mod, httpx.MockTransport(handler))
+    bot = gemini_bot()
+
+    saved = []
+
+    async def add_attachment(*, data, filename, mime="", kind=None):
+        saved.append((filename, mime, data))
+        return {"id": "gen", "name": filename, "mime": mime, "size": len(data)}
+
+    c = ctx(bot)
+    c.add_attachment = add_attachment
+    text = await drain(GeminiProvider(bot, settings).stream(c))
+    assert text == "畫好了"
+    assert saved == [("generated.png", "image/png", b"hello")]
 
 
 def test_every_kind_has_a_provider():

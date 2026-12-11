@@ -61,10 +61,23 @@ CREATE TABLE IF NOT EXISTS messages (
     error TEXT NOT NULL DEFAULT '',
     reply_to_id INTEGER,
     meta TEXT NOT NULL DEFAULT '{}',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);
+
+CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'file',
+    filename TEXT NOT NULL,
+    mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size INTEGER NOT NULL DEFAULT 0,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS bot_sessions (
     bot_id TEXT NOT NULL,
@@ -113,8 +126,19 @@ class Database:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(SCHEMA)
+            self._migrate()
         self.seed_muse_slots()
         self.recover_incomplete()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after 1.2.x without touching existing rows."""
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(messages)")}
+        if "attachments_json" not in cols:
+            self._conn.execute(
+                "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
+        # Indexes for the attachment table are cheap and idempotent.
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_attachments_kind"
+                           " ON attachments(kind)")
 
     def recover_incomplete(self) -> None:
         """After a restart, no reply is still running: mark them interrupted."""
@@ -232,9 +256,10 @@ class Database:
                 bots.append(self._bot(row))
         room["members"] = bots
         last = self._one(
-            "SELECT id, sender_type, sender_name, text, status, created_at FROM messages"
+            "SELECT id, sender_type, sender_name, text, status, attachments_json,"
+            " created_at FROM messages"
             " WHERE room_id = ? ORDER BY id DESC LIMIT 1", (room["id"],))
-        room["last_message"] = dict(last) if last else None
+        room["last_message"] = self._message(last) if last else None
         unread = self._one(
             "SELECT COUNT(*) AS n FROM messages WHERE room_id = ? AND id > ?"
             " AND sender_type != 'user' AND status IN ('done','error')",
@@ -317,19 +342,57 @@ class Database:
             " WHERE r.kind = 'direct' AND m.bot_id = ? LIMIT 1", (bot_id,))
         return self._room(row) if row else None
 
+    # -- attachments --------------------------------------------------------
+    def add_attachment(self, *, att_id: str, kind: str, filename: str, mime: str,
+                       size: int, path: str, sha256: str = "",
+                       origin: str = "user") -> dict:
+        self._write(
+            "INSERT INTO attachments (id, kind, filename, mime, size, path, sha256, origin,"
+            " created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (att_id, kind, filename, mime, int(size), path, sha256, origin, now_iso()))
+        return self.get_attachment(att_id)  # type: ignore[return-value]
+
+    def get_attachment(self, att_id: str) -> dict | None:
+        row = self._one("SELECT * FROM attachments WHERE id = ?", (att_id,))
+        return dict(row) if row else None
+
+    def list_attachments(self, ids: Iterable[str]) -> list[dict]:
+        out = []
+        for att_id in dict.fromkeys(ids):
+            row = self.get_attachment(att_id)
+            if row:
+                out.append(row)
+        return out
+
     # -- messages ----------------------------------------------------------
+    @staticmethod
+    def _message(row: sqlite3.Row) -> dict:
+        m = dict(row)
+        try:
+            m["meta"] = json.loads(m.get("meta") or "{}")
+        except ValueError:
+            m["meta"] = {}
+        try:
+            m["attachments"] = json.loads(m.get("attachments_json") or "[]")
+        except ValueError:
+            m["attachments"] = []
+        m.pop("attachments_json", None)
+        return m
+
     def add_message(self, *, room_id: str, sender_type: str, sender_name: str,
                     text: str = "", bot_id: str = "", status: str = "done",
                     error: str = "", reply_to_id: int | None = None,
-                    meta: dict | None = None) -> dict:
+                    meta: dict | None = None,
+                    attachments: list[dict] | None = None) -> dict:
         ts = now_iso()
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO messages (room_id, sender_type, bot_id, sender_name, text, status,"
-                " error, reply_to_id, meta, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " error, reply_to_id, meta, attachments_json, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (room_id, sender_type, bot_id, sender_name, text, status, error, reply_to_id,
-                 json.dumps(meta or {}, ensure_ascii=False), ts, ts))
+                 json.dumps(meta or {}, ensure_ascii=False),
+                 json.dumps(attachments or [], ensure_ascii=False), ts, ts))
             mid = int(cur.lastrowid or 0)
             self._conn.execute("UPDATE rooms SET updated_at = ? WHERE id = ?", (ts, room_id))
             if sender_type == "user":
@@ -339,13 +402,16 @@ class Database:
         return self.get_message(mid)  # type: ignore[return-value]
 
     def update_message(self, message_id: int, **fields) -> dict | None:
-        allowed = {"text", "status", "error", "meta", "sender_name"}
+        allowed = {"text", "status", "error", "meta", "sender_name", "attachments"}
         sets, args = ["updated_at = ?"], [now_iso()]
         for key, value in fields.items():
             if key not in allowed:
                 continue
             if key == "meta" and isinstance(value, dict):
                 value = json.dumps(value, ensure_ascii=False)
+            elif key == "attachments":
+                key = "attachments_json"
+                value = json.dumps(value or [], ensure_ascii=False)
             sets.append(f"{key} = ?")
             args.append(value)
         args.append(message_id)
@@ -354,14 +420,7 @@ class Database:
 
     def get_message(self, message_id: int) -> dict | None:
         row = self._one("SELECT * FROM messages WHERE id = ?", (message_id,))
-        if not row:
-            return None
-        m = dict(row)
-        try:
-            m["meta"] = json.loads(m.get("meta") or "{}")
-        except ValueError:
-            m["meta"] = {}
-        return m
+        return self._message(row) if row else None
 
     def list_messages(self, room_id: str, *, limit: int = 60, before_id: int | None = None,
                       after_id: int | None = None) -> list[dict]:
@@ -380,20 +439,13 @@ class Database:
                 "SELECT * FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT ?",
                 (room_id, limit))
             rows = list(reversed(rows))
-        out = []
-        for row in rows:
-            m = dict(row)
-            try:
-                m["meta"] = json.loads(m.get("meta") or "{}")
-            except ValueError:
-                m["meta"] = {}
-            out.append(m)
-        return out
+        return [self._message(row) for row in rows]
 
     def transcript(self, room_id: str, limit: int = 40) -> list[dict]:
         rows = self.list_messages(room_id, limit=limit)
         return [m for m in rows if m["sender_type"] in ("user", "bot")
-                and m["status"] in ("done", "error", "streaming") and m["text"].strip()]
+                and m["status"] in ("done", "error", "streaming")
+                and (m["text"].strip() or m.get("attachments"))]
 
     # -- muse sessions -----------------------------------------------------
     def get_bot_session(self, bot_id: str, room_id: str) -> str | None:
