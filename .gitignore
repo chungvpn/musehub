@@ -1,0 +1,49 @@
+# --- secrets / local config ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+cookies.txt
+*netscape*cookies*
+
+# --- runtime data ---
+data/
+downloads/
+browser/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+
+# --- backups / dumps ---
+*.bak
+*.bak.*
+*.orig
+*.rej
+*.tar.gz
+*.zip
+*.sql
+*.dump
+
+# --- python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- editors / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp

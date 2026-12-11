@@ -1,0 +1,538 @@
+"""MuseHub — multi-account Muse + AI messaging hub (FastAPI application)."""
+
+import asyncio
+import json
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .config import Settings
+from .db import AUTO_MODES, BOT_KINDS, Database
+from .hub import EventBus, Hub
+from .muse.browser_login import BrowserLoginError, BrowserLoginManager
+from .muse.cookies import CookieParseError, parse_cookies
+from .muse.errors import MuseError
+from .providers import KINDS, ProviderRegistry
+from .providers.base import ProviderError
+from .security import MIN_PASSWORD_LENGTH, SESSION_COOKIE, Security
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+VERSION = "1.2.3"
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _wants_https(request: Request) -> bool:
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+    return proto.split(",")[0].strip() == "https"
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings.from_env()
+    db = Database(settings.db_path)
+    security = Security(settings.password, settings.secret, settings.session_days,
+                        store=db)
+    bus = EventBus()
+    registry = ProviderRegistry(settings)
+    hub = Hub(db, settings, registry, bus, security)
+    login_manager = BrowserLoginManager(ttl_seconds=settings.muse_login_ttl)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        login_manager.start_sweeper()
+        try:
+            yield
+        finally:
+            await login_manager.aclose()
+            await registry.close_all()
+            db.close()
+
+    app = FastAPI(title="MuseHub", version=VERSION, docs_url=None, redoc_url=None,
+                  openapi_url=None, lifespan=lifespan)
+    app.state.settings = settings
+    app.state.db = db
+    app.state.security = security
+    app.state.bus = bus
+    app.state.hub = hub
+    app.state.registry = registry
+    app.state.browser_login = login_manager
+
+    # -- auth --------------------------------------------------------------
+    def is_authed(request: Request) -> bool:
+        return security.verify_session(request.cookies.get(SESSION_COOKIE))
+
+    def require_auth(request: Request) -> None:
+        if not is_authed(request):
+            raise HTTPException(status_code=401, detail="需要登入")
+
+    def require_csrf(request: Request) -> None:
+        if request.method in ("GET", "HEAD", "OPTIONS"):
+            return
+        if request.headers.get("x-musehub") != "1":
+            raise HTTPException(status_code=403, detail="缺少 X-MuseHub 標頭")
+
+    app.router.dependencies = []  # explicit per-route dependencies below
+
+    @app.middleware("http")
+    async def guards(request: Request, call_next):
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            length = request.headers.get("content-length")
+            if length and length.isdigit() and int(length) > 8 * 1024 * 1024:
+                return JSONResponse({"detail": "內容過大"}, status_code=413)
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        return response
+
+    # -- schemas -----------------------------------------------------------
+    class LoginIn(BaseModel):
+        password: str = Field(min_length=1, max_length=200)
+
+    class ChangePasswordIn(BaseModel):
+        current_password: str = Field(min_length=0, max_length=200)
+        new_password: str = Field(min_length=0, max_length=200)
+        confirm_password: str = Field(min_length=0, max_length=200)
+
+    class BotIn(BaseModel):
+        name: str = Field(min_length=1, max_length=40)
+        kind: str = "muse"
+        emoji: str = Field(default="🤖", max_length=8)
+        color: str = Field(default="#6C8CFF", max_length=16)
+        model: str = Field(default="", max_length=120)
+        base_url: str = Field(default="", max_length=300)
+        system_prompt: str = Field(default="", max_length=8000)
+        secret: str | None = Field(default=None, max_length=60000)
+        enabled: bool = True
+        muse_session_mode: str = "per_room"
+
+    class BotPatch(BaseModel):
+        name: str | None = Field(default=None, min_length=1, max_length=40)
+        emoji: str | None = Field(default=None, max_length=8)
+        color: str | None = Field(default=None, max_length=16)
+        model: str | None = Field(default=None, max_length=120)
+        base_url: str | None = Field(default=None, max_length=300)
+        system_prompt: str | None = Field(default=None, max_length=8000)
+        secret: str | None = Field(default=None, max_length=60000)
+        enabled: bool | None = None
+        muse_session_mode: str | None = None
+
+    class RoomIn(BaseModel):
+        kind: str = "group"
+        name: str = Field(default="", max_length=60)
+        bot_id: str | None = None
+        member_ids: list[str] = Field(default_factory=list)
+        auto_mode: str = "none"
+        default_bot_id: str = ""
+
+    class RoomPatch(BaseModel):
+        name: str | None = Field(default=None, max_length=60)
+        auto_mode: str | None = None
+        default_bot_id: str | None = None
+        member_ids: list[str] | None = None
+
+    class MessageIn(BaseModel):
+        text: str = Field(min_length=1, max_length=20000)
+
+    class MuseLoginStartIn(BaseModel):
+        identifier: str = Field(min_length=1, max_length=200)
+
+    class MuseLoginVerifyIn(BaseModel):
+        login_session_id: str = Field(min_length=1, max_length=64)
+        secret: str = Field(min_length=1, max_length=200)
+
+    class MuseLoginCancelIn(BaseModel):
+        login_session_id: str = Field(default="", max_length=64)
+
+    # -- public routes -----------------------------------------------------
+    @app.get("/healthz")
+    async def healthz():
+        return {"ok": True, "version": VERSION, "bots": len(db.list_bots())}
+
+    @app.get("/api/login", include_in_schema=False)
+    async def login_state(request: Request):
+        return {"authenticated": is_authed(request), "user_name": settings.user_name,
+                "version": VERSION}
+
+    @app.post("/api/login")
+    async def login(body: LoginIn, request: Request, response: Response):
+        client = _client_ip(request)
+        if security.rate_limited(client):
+            raise HTTPException(status_code=429, detail="嘗試次數過多，請 10 分鐘後再試。")
+        if not security.check_password(body.password):
+            security.note_failure(client)
+            raise HTTPException(status_code=401, detail="密碼不正確。")
+        security.clear_failures(client)
+        token = security.issue_session()
+        response.set_cookie(
+            SESSION_COOKIE, token, max_age=security.session_seconds, httponly=True,
+            samesite="lax", secure=(settings.cookie_secure_effective or _wants_https(request)),
+            path="/")
+        return {"ok": True, "user_name": settings.user_name}
+
+    @app.post("/api/logout")
+    async def logout(response: Response):
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return {"ok": True}
+
+    @app.get("/api/me")
+    async def me(request: Request):
+        if not is_authed(request):
+            raise HTTPException(status_code=401, detail="需要登入")
+        return {"authenticated": True, "user_name": settings.user_name, "version": VERSION,
+                "kinds": [{"value": k, "label": v[0]} for k, v in KINDS.items()],
+                "bot_kinds": list(BOT_KINDS),
+                "password_source": security.password_source,
+                "password_changed_at": security.password_changed_at,
+                "min_password_length": MIN_PASSWORD_LENGTH}
+
+    @app.post("/api/change-password")
+    async def change_password(body: ChangePasswordIn, request: Request,
+                              _: None = Depends(require_auth)):
+        """以目前密碼驗證後，把新密碼的雜湊存進資料庫，立即生效。"""
+        require_csrf(request)
+        client = _client_ip(request)
+        if security.rate_limited(client):
+            raise HTTPException(status_code=429, detail="嘗試次數過多，請 10 分鐘後再試。")
+        if not body.confirm_password:
+            raise HTTPException(status_code=400, detail="請再次輸入新密碼。")
+        if body.new_password != body.confirm_password:
+            raise HTTPException(status_code=400, detail="兩次輸入的新密碼不一致。")
+        if len(body.new_password) < MIN_PASSWORD_LENGTH:
+            raise HTTPException(status_code=400,
+                                detail=f"新密碼至少需要 {MIN_PASSWORD_LENGTH} 碼。")
+        if not body.current_password:
+            raise HTTPException(status_code=400, detail="請輸入目前密碼。")
+        if not security.check_password(body.current_password):
+            security.note_failure(client)
+            raise HTTPException(status_code=401, detail="目前密碼不正確。")
+        if body.new_password == body.current_password:
+            raise HTTPException(status_code=400, detail="新密碼與目前密碼相同，請換一組。")
+        security.clear_failures(client)
+        changed_at = security.change_password(body.current_password, body.new_password)
+        return {"ok": True, "password_source": security.password_source,
+                "password_changed_at": changed_at}
+
+    # -- bots --------------------------------------------------------------
+    @app.get("/api/bots")
+    async def list_bots(_: None = Depends(require_auth)):
+        return {"bots": db.list_bots()}
+
+    @app.post("/api/bots")
+    async def create_bot(body: BotIn, request: Request, _: None = Depends(require_auth)):
+        require_csrf(request)
+        if body.kind not in KINDS:
+            raise HTTPException(status_code=400, detail="不支援的機器人類型")
+        secret = body.secret or ""
+        if body.kind == "muse" and secret:
+            try:
+                secret = parse_cookies(secret)
+            except CookieParseError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        bot = db.create_bot(
+            name=body.name.strip(), emoji=body.emoji or "🤖", color=body.color or "#6C8CFF",
+            kind=body.kind, model=body.model.strip(), base_url=body.base_url.strip(),
+            system_prompt=body.system_prompt, secret_enc=security.encrypt(secret),
+            enabled=body.enabled, muse_session_mode=body.muse_session_mode,
+            status="unconfigured" if not secret else "unknown",
+            status_detail="尚未測試" if secret else "尚未設定")
+        bus.publish("bot.updated", {"bot": bot})
+        return {"bot": bot}
+
+    @app.patch("/api/bots/{bot_id}")
+    async def patch_bot(bot_id: str, body: BotPatch, request: Request,
+                        _: None = Depends(require_auth)):
+        require_csrf(request)
+        existing = db.get_bot(bot_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="找不到機器人")
+        fields: dict = {}
+        for key in ("name", "emoji", "color", "model", "base_url", "system_prompt",
+                    "enabled", "muse_session_mode"):
+            value = getattr(body, key)
+            if value is not None:
+                fields[key] = value
+        if body.secret is not None:
+            secret = body.secret.strip()
+            if secret:
+                if existing["kind"] == "muse":
+                    try:
+                        secret = parse_cookies(secret)
+                    except CookieParseError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                fields["secret_enc"] = security.encrypt(secret)
+                fields["status"] = "unknown"
+                fields["status_detail"] = "Cookie/Key 已更新，尚未測試"
+            elif body.secret == "":
+                fields["secret_enc"] = ""
+                fields["status"] = "unconfigured"
+                fields["status_detail"] = "尚未設定"
+        bot = db.update_bot(bot_id, **fields)
+        if fields.get("secret_enc") is not None:
+            await registry.drop(bot_id)
+        if bot:
+            bus.publish("bot.updated", {"bot": bot})
+        return {"bot": bot}
+
+    @app.delete("/api/bots/{bot_id}")
+    async def delete_bot(bot_id: str, request: Request, _: None = Depends(require_auth)):
+        require_csrf(request)
+        if not db.get_bot(bot_id):
+            raise HTTPException(status_code=404, detail="找不到機器人")
+        await registry.drop(bot_id)
+        db.delete_bot(bot_id)
+        bus.publish("bots.changed", {})
+        return {"ok": True}
+
+    @app.post("/api/bots/{bot_id}/test")
+    async def test_bot(bot_id: str, request: Request, _: None = Depends(require_auth)):
+        require_csrf(request)
+        try:
+            result = await asyncio.wait_for(hub.test_bot(bot_id), timeout=90)
+        except MuseError as exc:
+            raise HTTPException(status_code=exc.http_status,
+                                detail=f"{exc}") from exc
+        except ProviderError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="測試逾時（90 秒），請稍後再試。")
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="找不到機器人") from exc
+        return {"result": result, "bot": db.get_bot(bot_id)}
+
+    # -- Muse email/password login (headless Chromium → cookie) ------------
+    def _login_bot(bot_id: str) -> dict:
+        bot = db.get_bot(bot_id)
+        if not bot:
+            raise HTTPException(status_code=404, detail="找不到機器人")
+        if bot["kind"] != "muse":
+            raise HTTPException(status_code=400, detail="只有 Muse 槽位可以用 Email 登入。")
+        return bot
+
+    @app.post("/api/bots/{bot_id}/muse-login/start")
+    async def muse_login_start(bot_id: str, body: MuseLoginStartIn, request: Request,
+                               _: None = Depends(require_auth)):
+        require_csrf(request)
+        _login_bot(bot_id)
+        manager: BrowserLoginManager = request.app.state.browser_login
+        try:
+            result = await manager.start(bot_id=bot_id, identifier=body.identifier)
+        except BrowserLoginError as exc:
+            raise HTTPException(status_code=503 if exc.kind == "unavailable" else 400,
+                                detail=str(exc)) from exc
+        return result
+
+    @app.post("/api/bots/{bot_id}/muse-login/verify")
+    async def muse_login_verify(bot_id: str, body: MuseLoginVerifyIn, request: Request,
+                                _: None = Depends(require_auth)):
+        require_csrf(request)
+        _login_bot(bot_id)
+        manager: BrowserLoginManager = request.app.state.browser_login
+        try:
+            result = await manager.verify(login_session_id=body.login_session_id,
+                                          secret=body.secret)
+        except BrowserLoginError as exc:
+            raise HTTPException(status_code=503 if exc.kind == "unavailable" else 400,
+                                detail=str(exc)) from exc
+        if result.get("bot_id") and result["bot_id"] != bot_id:
+            raise HTTPException(status_code=400,
+                                detail="登入流程與這個機器人不符，請重新開始。")
+        header = result["header"]
+        bot = db.update_bot(
+            bot_id, secret_enc=security.encrypt(header), status="unknown",
+            status_detail="已透過 Email 登入取得 Cookie，尚未測試")
+        await registry.drop(bot_id)
+        if bot:
+            bus.publish("bot.updated", {"bot": bot})
+        # Cookie values never travel back to the browser; only their names.
+        return {"ok": True, "cookies": result.get("cookies") or [],
+                "count": len(result.get("cookies") or []), "bot": bot}
+
+    @app.post("/api/bots/{bot_id}/muse-login/cancel")
+    async def muse_login_cancel(bot_id: str, body: MuseLoginCancelIn, request: Request,
+                                _: None = Depends(require_auth)):
+        require_csrf(request)
+        _login_bot(bot_id)
+        manager: BrowserLoginManager = request.app.state.browser_login
+        closed = await manager.cancel(body.login_session_id or None, bot_id=bot_id)
+        return {"ok": True, "cancelled": closed}
+
+    # -- rooms -------------------------------------------------------------
+    @app.get("/api/rooms")
+    async def list_rooms(_: None = Depends(require_auth)):
+        return {"rooms": db.list_rooms()}
+
+    @app.post("/api/rooms")
+    async def create_room(body: RoomIn, request: Request, _: None = Depends(require_auth)):
+        require_csrf(request)
+        if body.kind not in ("direct", "group"):
+            raise HTTPException(status_code=400, detail="聊天室類型錯誤")
+        if body.auto_mode not in AUTO_MODES:
+            raise HTTPException(status_code=400, detail="自動回覆模式錯誤")
+        if body.kind == "direct":
+            if not body.bot_id:
+                raise HTTPException(status_code=400, detail="私人對話需要指定機器人")
+            bot = db.get_bot(body.bot_id)
+            if not bot:
+                raise HTTPException(status_code=404, detail="找不到機器人")
+            existing = db.find_direct_room(body.bot_id)
+            if existing:
+                existing["members"] = [db.get_bot(i) for i in existing["member_ids"]]
+                return {"room": existing, "existing": True}
+            room = db.create_room(kind="direct", name=body.name or bot["name"],
+                                  member_ids=[body.bot_id])
+        else:
+            member_ids = [i for i in dict.fromkeys(body.member_ids)]
+            if not member_ids:
+                raise HTTPException(status_code=400, detail="群組至少需要一位成員")
+            for mid in member_ids:
+                if not db.get_bot(mid):
+                    raise HTTPException(status_code=400, detail=f"成員不存在：{mid}")
+            default_bot = body.default_bot_id if body.default_bot_id in member_ids else member_ids[0]
+            name = body.name.strip() or "新群組"
+            room = db.create_room(kind="group", name=name, member_ids=member_ids,
+                                  auto_mode=body.auto_mode, default_bot_id=default_bot)
+        room["members"] = [b for b in (db.get_bot(i) for i in room["member_ids"]) if b]
+        bus.publish("rooms.changed", {})
+        return {"room": room}
+
+    @app.patch("/api/rooms/{room_id}")
+    async def patch_room(room_id: str, body: RoomPatch, request: Request,
+                         _: None = Depends(require_auth)):
+        require_csrf(request)
+        room = db.get_room(room_id)
+        if not room:
+            raise HTTPException(status_code=404, detail="找不到聊天室")
+        try:
+            updated = db.update_room(room_id, name=body.name, auto_mode=body.auto_mode,
+                                     default_bot_id=body.default_bot_id,
+                                     member_ids=body.member_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="設定值錯誤") from exc
+        if updated:
+            updated["members"] = [b for b in (db.get_bot(i) for i in updated["member_ids"]) if b]
+            bus.publish("room.updated", {"room": updated})
+        return {"room": updated}
+
+    @app.delete("/api/rooms/{room_id}")
+    async def delete_room(room_id: str, request: Request, _: None = Depends(require_auth)):
+        require_csrf(request)
+        if not db.get_room(room_id):
+            raise HTTPException(status_code=404, detail="找不到聊天室")
+        db.delete_room(room_id)
+        bus.publish("rooms.changed", {})
+        return {"ok": True}
+
+    @app.get("/api/rooms/{room_id}/messages")
+    async def room_messages(room_id: str, limit: int = 60, before_id: int | None = None,
+                            _: None = Depends(require_auth)):
+        if not db.get_room(room_id):
+            raise HTTPException(status_code=404, detail="找不到聊天室")
+        msgs = db.list_messages(room_id, limit=limit, before_id=before_id)
+        return {"messages": msgs, "has_more": len(msgs) >= limit and bool(msgs)}
+
+    @app.post("/api/rooms/{room_id}/messages")
+    async def send_message(room_id: str, body: MessageIn, request: Request,
+                           _: None = Depends(require_auth)):
+        require_csrf(request)
+        room = db.get_room(room_id)
+        if not room:
+            raise HTTPException(status_code=404, detail="找不到聊天室")
+        text = body.text.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="訊息不能是空白")
+        if not room["member_ids"]:
+            raise HTTPException(status_code=400, detail="這個聊天室沒有成員")
+        msg = hub.add_user_message(room_id, text)
+        hub.start_turn(room_id, msg)
+        return {"message": msg}
+
+    @app.post("/api/rooms/{room_id}/read")
+    async def mark_read(room_id: str, request: Request, _: None = Depends(require_auth)):
+        require_csrf(request)
+        if not db.get_room(room_id):
+            raise HTTPException(status_code=404, detail="找不到聊天室")
+        db.mark_read(room_id)
+        room = db.get_room(room_id)
+        return {"room": room}
+
+    @app.post("/api/rooms/{room_id}/stop")
+    async def stop_room(room_id: str, request: Request, _: None = Depends(require_auth)):
+        require_csrf(request)
+        if not db.get_room(room_id):
+            raise HTTPException(status_code=404, detail="找不到聊天室")
+        hub.request_stop(room_id)
+        return {"ok": True}
+
+    # -- live events -------------------------------------------------------
+    @app.get("/api/events")
+    async def events(request: Request, _: None = Depends(require_auth)):
+        async def gen():
+            yield "retry: 3000\n\n"
+            async for item in bus.subscribe():
+                if await request.is_disconnected():
+                    break
+                payload = json.dumps(item, ensure_ascii=False, default=str)
+                yield f"id: {item['id']}\nevent: {item['event']}\ndata: {payload}\n\n"
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache",
+                                          "X-Accel-Buffering": "no"})
+
+    # -- static / PWA ------------------------------------------------------
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    async def manifest():
+        return FileResponse(STATIC_DIR / "manifest.webmanifest",
+                            media_type="application/manifest+json")
+
+    @app.get("/sw.js", include_in_schema=False)
+    async def service_worker():
+        return FileResponse(STATIC_DIR / "sw.js", media_type="application/javascript",
+                            headers={"Cache-Control": "no-cache",
+                                     "Service-Worker-Allowed": "/"})
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon():
+        icon = STATIC_DIR / "icons" / "icon-192.png"
+        if icon.exists():
+            return FileResponse(icon, media_type="image/png")
+        return Response(status_code=204)
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    async def index():
+        page = STATIC_DIR / "index.html"
+        if not page.exists():
+            return HTMLResponse("<h1>MuseHub</h1><p>static/index.html missing</p>")
+        return FileResponse(page, media_type="text/html",
+                            headers={"Cache-Control": "no-cache"})
+
+    @app.get("/{path:path}", include_in_schema=False)
+    async def spa_fallback(path: str):
+        if path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="not found")
+        root = STATIC_DIR.resolve()
+        try:
+            candidate = (root / path).resolve()
+        except (OSError, ValueError):
+            candidate = root / "index.html"
+        if path and candidate.is_file() and str(candidate).startswith(str(root) + os.sep):
+            return FileResponse(candidate)
+        return FileResponse(root / "index.html", media_type="text/html")
+
+    return app
+
+
+app = None if os.getenv("MUSEHUB_NO_AUTOAPP") == "1" else create_app()  # type: ignore[assignment]

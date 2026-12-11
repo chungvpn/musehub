@@ -1,0 +1,9 @@
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+pydantic>=2.7,<3
+httpx>=0.27,<1.0
+curl_cffi>=0.11
+noiseprotocol>=0.3.1
+cryptography>=42
+protobuf>=5.27
+playwright>=1.48,<2

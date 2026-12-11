@@ -1,0 +1,1367 @@
+/* MuseHub front-end — no build step, no framework. */
+(() => {
+  'use strict';
+
+  const $ = (sel) => document.querySelector(sel);
+  const el = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = text;
+    return n;
+  };
+
+  const state = {
+    me: null,
+    bots: [],
+    rooms: [],
+    room: null,
+    messages: [],
+    typing: new Map(),      // roomId -> Map(botId -> name)
+    sse: null,
+    sseOpen: false,
+    pollTimer: null,
+    mention: { open: false, items: [], index: 0, start: 0 },
+    discussPrev: new Map(), // roomId -> auto_mode before the discuss toggle was switched on
+    settingsOpen: false,
+    modalCleanup: null,
+  };
+
+  const KIND_LABEL = { muse: 'Muse', openai: 'OpenAI 相容', gemini: 'Gemini', demo: '測試' };
+  const AUTO_LABEL = { none: '不自動回', default: '指定預設成員回', all: '全員輪流回', discuss: '自動討論（全員 2 輪）' };
+  const STATUS_LABEL = {
+    ok: '正常', error: '錯誤', auth: '需要重新登入', unknown: '未測試',
+    unconfigured: '未設定', unavailable: '暫時無法使用', timeout: '逾時', gateway: '通道錯誤',
+  };
+
+  /* ---------------- API ---------------- */
+  async function api(path, { method = 'GET', body, silent = false, sessionExpiry = true } = {}) {
+    const headers = { 'X-MuseHub': '1' };
+    let payload;
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      payload = JSON.stringify(body);
+    }
+    let res;
+    try {
+      res = await fetch(path, { method, headers, body: payload, credentials: 'same-origin' });
+    } catch (err) {
+      if (!silent) toast('連線失敗，請確認網路。');
+      throw err;
+    }
+    if (res.status === 401 && sessionExpiry) {
+      showLogin();
+      const err = new Error('需要登入');
+      err.status = 401;
+      throw err;
+    }
+    let data = null;
+    const text = await res.text();
+    if (text) { try { data = JSON.parse(text); } catch (_) { data = { detail: text }; } }
+    if (!res.ok) {
+      const err = new Error((data && (data.detail || data.message)) || `HTTP ${res.status}`);
+      err.status = res.status;
+      err.data = data;
+      if (!silent) toast(err.message);
+      throw err;
+    }
+    return data;
+  }
+
+  function toast(message, ms = 2800) {
+    const node = $('#toast');
+    node.textContent = message;
+    node.classList.remove('hidden');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => node.classList.add('hidden'), ms);
+  }
+
+  /* ---------------- login ---------------- */
+  function showLogin() {
+    $('#app').classList.add('hidden');
+    $('#settings-screen').classList.add('hidden');
+    $('#login-screen').classList.remove('hidden');
+    setTimeout(() => $('#login-password').focus(), 50);
+  }
+
+  async function boot() {
+    try {
+      state.me = await api('/api/me', { silent: true });
+    } catch (err) {
+      showLogin();
+      return;
+    }
+    try {
+      await enterApp();
+    } catch (err) {
+      console.error('enterApp failed', err);
+      toast('介面載入失敗：' + (err && err.message ? err.message : err), 5000);
+    }
+  }
+
+  $('#login-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const btn = $('#login-btn');
+    const pwd = $('#login-password').value;
+    $('#login-error').textContent = '';
+    btn.disabled = true;
+    try {
+      await api('/api/login', { method: 'POST', body: { password: pwd }, silent: true });
+      $('#login-password').value = '';
+      state.me = await api('/api/me', { silent: true });
+      await enterApp();
+    } catch (err) {
+      $('#login-error').textContent = err.message || '登入失敗';
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  async function enterApp() {
+    $('#login-screen').classList.add('hidden');
+    $('#app').classList.remove('hidden');
+    await refreshBots();
+    await refreshRooms();
+    connectSSE();
+    renderStatus();
+    renderRoomList();
+    const hashRoom = decodeURIComponent(location.hash.replace('#room-', ''));
+    if (hashRoom && state.rooms.some((r) => r.id === hashRoom)) openRoom(hashRoom);
+    else if (window.innerWidth > 860 && state.rooms.length) openRoom(state.rooms[0].id);
+  }
+
+  /* ---------------- data ---------------- */
+  async function refreshBots() {
+    try { state.bots = (await api('/api/bots', { silent: true })).bots || []; } catch (_) {}
+    renderStatus();
+    if (state.settingsOpen) renderBots();
+  }
+
+  async function refreshRooms() {
+    try { state.rooms = (await api('/api/rooms', { silent: true })).rooms || []; } catch (_) {}
+    renderRoomList();
+    if (state.room) {
+      const fresh = state.rooms.find((r) => r.id === state.room.id);
+      if (fresh) { state.room = fresh; renderHeader(); }
+    }
+  }
+
+  function botById(id) { return state.bots.find((b) => b.id === id); }
+
+  /* ---------------- SSE ---------------- */
+  function connectSSE() {
+    if (state.sse) state.sse.close();
+    const es = new EventSource('/api/events');
+    state.sse = es;
+    es.onopen = () => {
+      const reconnected = state.sseOpenedOnce;
+      state.sseOpenedOnce = true;
+      state.sseOpen = true;
+      stopPolling();
+      if (reconnected) { refreshRooms(); refreshCurrentMessages(); }
+    };
+    es.onerror = () => { state.sseOpen = false; startPolling(); };
+    const on = (name, fn) => es.addEventListener(name, (ev) => {
+      let payload;
+      try { payload = JSON.parse(ev.data); } catch (_) { return; }
+      fn(payload.data || {});
+    });
+    on('message.created', ({ message }) => handleMessage(message));
+    on('message.updated', ({ message }) => handleMessage(message));
+    on('room.updated', ({ room }) => {
+      const i = state.rooms.findIndex((r) => r.id === room.id);
+      if (i >= 0) {
+        if (!room.members) room.members = state.rooms[i].members;
+        state.rooms[i] = room;
+      } else state.rooms.unshift(room);
+      sortRooms();
+      renderRoomList();
+      if (state.room && state.room.id === room.id) { state.room = room; renderHeader(); }
+    });
+    on('rooms.changed', () => refreshRooms());
+    on('bot.updated', ({ bot }) => {
+      const i = state.bots.findIndex((b) => b.id === bot.id);
+      if (i >= 0) state.bots[i] = bot; else state.bots.push(bot);
+      renderStatus();
+      if (state.settingsOpen) renderBots();
+    });
+    on('bots.changed', () => refreshBots());
+    on('typing', ({ room_id, bot_id, name, state: st }) => {
+      const m = state.typing.get(room_id) || new Map();
+      if (st === 'idle') m.delete(bot_id); else m.set(bot_id, name);
+      state.typing.set(room_id, m);
+      renderTyping();
+      renderStopButton();
+    });
+    on('turn.done', () => { renderStopButton(); });
+  }
+
+  function startPolling() {
+    if (state.pollTimer) return;
+    state.pollTimer = setInterval(async () => {
+      await refreshRooms();
+      if (state.room) await refreshCurrentMessages();
+      if (state.sseOpen) stopPolling();
+    }, 4000);
+  }
+  function stopPolling() {
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+  }
+
+  function handleMessage(message) {
+    const inRoom = state.room && message.room_id === state.room.id;
+    if (inRoom) {
+      const idx = state.messages.findIndex((m) => m.id === message.id);
+      if (idx >= 0) state.messages[idx] = message;
+      else state.messages.push(message);
+      renderMessages(message);
+      if (message.sender_type !== 'user' && message.status !== 'thinking') scheduleMarkRead();
+    }
+    const r = state.rooms.find((x) => x.id === message.room_id);
+    if (r) {
+      if (message.id >= ((r.last_message && r.last_message.id) || 0)) r.last_message = message;
+      if (!inRoom && message.sender_type !== 'user') r.unread = (r.unread || 0) + 1;
+      renderRoomList();
+    }
+    renderStopButton();
+  }
+
+  /* ---------------- rooms list ---------------- */
+  function sortRooms() {
+    state.rooms.sort((a, b) => {
+      const la = (a.last_message && a.last_message.id) || 0;
+      const lb = (b.last_message && b.last_message.id) || 0;
+      return lb - la;
+    });
+  }
+
+  function roomTitle(room) {
+    if (room.kind === 'group') return room.name || '未命名群組';
+    const members = room.members || [];
+    return members.length ? members[0].name : (room.name || '私人對話');
+  }
+
+  function roomAvatarNode(room) {
+    const members = (room.members || []).filter(Boolean);
+    if (room.kind === 'group') {
+      const wrap = el('span', 'avatar-stack');
+      members.slice(0, 3).forEach((b) => {
+        const a = el('span', 'avatar sm');
+        a.style.background = alpha(b.color, 0.18);
+        a.style.color = b.color;
+        a.textContent = b.emoji || '🤖';
+        wrap.appendChild(a);
+      });
+      if (!members.length) {
+        const a = el('span', 'avatar sm', '👥');
+        wrap.appendChild(a);
+      }
+      return wrap;
+    }
+    const b = members[0];
+    const a = el('span', 'avatar');
+    if (b) {
+      a.style.background = alpha(b.color, 0.18);
+      a.style.color = b.color;
+      a.textContent = b.emoji || '🤖';
+    } else a.textContent = '💬';
+    return a;
+  }
+
+  function renderRoomList() {
+    const list = $('#room-list');
+    const q = ($('#room-search').value || '').trim().toLowerCase();
+    list.textContent = '';
+    const rooms = state.rooms.filter((r) => !q || roomTitle(r).toLowerCase().includes(q));
+    if (!rooms.length) {
+      const hint = el('div', 'hint', state.rooms.length
+        ? '沒有符合的對話。'
+        : '還沒有對話。按右上「＋」建立 1 對 1 或群組聊天。');
+      hint.style.margin = '12px 6px';
+      list.appendChild(hint);
+      return;
+    }
+    rooms.forEach((room) => {
+      const item = el('button', 'room-item' + (state.room && state.room.id === room.id ? ' active' : ''));
+      item.type = 'button';
+      item.appendChild(roomAvatarNode(room));
+      const meta = el('div', 'room-meta');
+      const nameRow = el('div', 'room-name');
+      nameRow.appendChild(el('span', '', roomTitle(room)));
+      const last = room.last_message;
+      nameRow.appendChild(el('span', '', last ? shortTime(last.created_at) : ''));
+      meta.appendChild(nameRow);
+      const preview = el('div', 'room-preview');
+      const typingNames = typingNamesFor(room.id);
+      if (typingNames.length) preview.textContent = `${typingNames.join('、')} 正在回覆…`;
+      else if (last) preview.textContent = `${last.sender_type === 'user' ? '你：' : ''}${(last.text || '').replace(/\s+/g, ' ').slice(0, 60)}`;
+      else preview.textContent = room.kind === 'group' ? [...new Set((room.members || []).map((b) => b && b.name))].join('、') || '沒有成員' : '新對話';
+      meta.appendChild(preview);
+      item.appendChild(meta);
+      if (room.unread && (!state.room || state.room.id !== room.id)) {
+        item.appendChild(el('span', 'badge', String(room.unread)));
+      }
+      item.addEventListener('click', () => openRoom(room.id));
+      list.appendChild(item);
+    });
+  }
+
+  /* ---------------- chat ---------------- */
+  async function openRoom(roomId) {
+    const room = state.rooms.find((r) => r.id === roomId);
+    if (!room) return;
+    state.room = room;
+    state.messages = [];
+    document.body.classList.add('view-chat');
+    $('#empty-state').classList.add('hidden');
+    $('#chat-view').classList.remove('hidden');
+    renderHeader();
+    renderRoomList();
+    await refreshCurrentMessages();
+    renderMessages();
+    markRead(roomId);
+    history.replaceState(null, '', `#room-${encodeURIComponent(roomId)}`);
+    if (window.innerWidth > 860) $('#composer-input').focus();
+  }
+
+  function closeChatOnMobile() {
+    document.body.classList.remove('view-chat');
+    state.room = null;
+    $('#chat-view').classList.add('hidden');
+    $('#empty-state').classList.remove('hidden');
+    history.replaceState(null, '', location.pathname);
+  }
+
+  async function refreshCurrentMessages() {
+    if (!state.room) return;
+    try {
+      const data = await api(`/api/rooms/${state.room.id}/messages?limit=80`, { silent: true });
+      const incoming = data.messages || [];
+      const changed = incoming.length !== state.messages.length
+        || incoming.some((m, i) => !state.messages[i] || state.messages[i].id !== m.id
+          || state.messages[i].text !== m.text || state.messages[i].status !== m.status);
+      if (changed) { state.messages = incoming; renderMessages(); }
+    } catch (_) {}
+  }
+
+  let markReadTimer = null;
+  function scheduleMarkRead() {
+    if (!state.room) return;
+    clearTimeout(markReadTimer);
+    const roomId = state.room.id;
+    markReadTimer = setTimeout(() => markRead(roomId), 600);
+  }
+
+  function markRead(roomId) {
+    api(`/api/rooms/${roomId}/read`, { method: 'POST', silent: true }).then((data) => {
+      const i = state.rooms.findIndex((r) => r.id === roomId);
+      if (i >= 0 && data.room) {
+        if (!data.room.members) data.room.members = state.rooms[i].members;
+        data.room.unread = 0;
+        state.rooms[i] = data.room;
+        if (state.room && state.room.id === roomId) state.room.unread = 0;
+        renderRoomList();
+      }
+    }).catch(() => {});
+  }
+
+  function renderHeader() {
+    const room = state.room;
+    if (!room) return;
+    $('#chat-name').textContent = roomTitle(room);
+    const members = (room.members || []).filter(Boolean);
+    let sub;
+    if (room.kind === 'group') {
+      sub = `${members.map((b) => b.name).join('、')} ・ ${AUTO_LABEL[room.auto_mode] || ''}`;
+    } else {
+      const b = members[0];
+      sub = b ? `${KIND_LABEL[b.kind] || b.kind}${b.status && b.status !== 'ok' ? ' ・ ' + (STATUS_LABEL[b.status] || b.status) : ''}` : '沒有成員';
+    }
+    $('#chat-sub').textContent = sub;
+    const avatar = $('#chat-avatar');
+    const b = members[0];
+    avatar.textContent = room.kind === 'group' ? '👥' : (b ? b.emoji : '💬');
+    avatar.style.color = b ? b.color : '';
+    avatar.style.background = b ? alpha(b.color, 0.18) : '';
+    renderTyping();
+    renderStopButton();
+    renderComposerTools();
+  }
+
+  function renderComposerTools() {
+    const room = state.room;
+    const isGroup = !!room && room.kind === 'group';
+    $('#composer-tools').classList.toggle('hidden', !isGroup);
+    const on = isGroup && (room.auto_mode || 'none') === 'discuss';
+    const btn = $('#btn-discuss');
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.textContent = on ? '💬 自動討論：開（2 輪）' : '💬 自動討論：關';
+  }
+
+  function applyRoomUpdate(room) {
+    const i = state.rooms.findIndex((r) => r.id === room.id);
+    if (i >= 0) {
+      if (!room.members) room.members = state.rooms[i].members;
+      state.rooms[i] = room;
+    } else {
+      state.rooms.unshift(room);
+    }
+    if (state.room && state.room.id === room.id) {
+      if (!room.members) room.members = state.room.members;
+      state.room = room;
+      renderHeader();
+    }
+    sortRooms();
+    renderRoomList();
+  }
+
+  async function setAutoMode(roomId, mode) {
+    try {
+      const data = await api(`/api/rooms/${roomId}`, { method: 'PATCH', body: { auto_mode: mode } });
+      if (data && data.room) applyRoomUpdate(data.room);
+      toast(mode === 'discuss' ? '已開啟自動討論：全員 2 輪' : '已關閉自動討論');
+    } catch (_) {}
+  }
+
+  function typingNamesFor(roomId) {
+    const m = state.typing.get(roomId);
+    return m ? [...m.values()] : [];
+  }
+
+  function renderTyping() {
+    const ind = $('#typing-indicator');
+    const names = state.room ? typingNamesFor(state.room.id) : [];
+    if (names.length) {
+      ind.textContent = `${names.join('、')} 正在回覆`;
+      ind.classList.remove('hidden');
+    } else ind.classList.add('hidden');
+  }
+
+  function renderStopButton() {
+    const busy = state.messages.some((m) => m.status === 'thinking' || m.status === 'streaming');
+    $('#btn-stop').hidden = !busy;
+  }
+
+  function renderMessages(scrollHint) {
+    const box = $('#messages');
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+    box.textContent = '';
+    let lastDay = '';
+    state.messages.forEach((m) => {
+      const day = dayLabel(m.created_at);
+      if (day !== lastDay) { box.appendChild(el('div', 'day-sep', day)); lastDay = day; }
+      box.appendChild(messageNode(m));
+    });
+    if (atBottom || scrollHint) box.scrollTop = box.scrollHeight;
+  }
+
+  function messageNode(m) {
+    if (m.sender_type === 'notice' || m.sender_type === 'system') {
+      return el('div', 'msg-notice', m.text || '');
+    }
+    const bot = m.bot_id ? botById(m.bot_id) : null;
+    const isUser = m.sender_type === 'user';
+    const row = el('div', 'msg-row ' + (isUser ? 'user' : 'bot'));
+    if (!isUser) {
+      const av = el('span', 'avatar sm');
+      av.textContent = (bot && bot.emoji) || '🤖';
+      if (bot) { av.style.background = alpha(bot.color, 0.18); av.style.color = bot.color; }
+      row.appendChild(av);
+    }
+    const wrap = el('div', 'bubble-wrap');
+    if (!isUser && state.room && state.room.kind === 'group') {
+      const sp = el('div', 'speaker');
+      sp.appendChild(el('span', '', m.sender_name || (bot && bot.name) || 'AI'));
+      wrap.appendChild(sp);
+    }
+    const bubble = el('div', 'bubble');
+    if (m.status === 'thinking' && !m.text) {
+      const dots = el('span', 'thinking');
+      dots.appendChild(el('i')); dots.appendChild(el('i')); dots.appendChild(el('i'));
+      bubble.appendChild(dots);
+    } else {
+      bubble.appendChild(renderRich(m.text || ''));
+    }
+    if (m.status === 'error' || m.status === 'cancelled') {
+      bubble.classList.add('error');
+      if (m.status === 'error') {
+        bubble.appendChild(el('div', 'msg-time', m.error ? `⚠ ${m.error}` : '⚠ 回覆失敗'));
+      } else {
+        bubble.appendChild(el('div', 'msg-time', '已停止'));
+      }
+    }
+    wrap.appendChild(bubble);
+    if (m.status === 'done' || m.status === 'error') wrap.appendChild(el('div', 'msg-time', shortTime(m.created_at)));
+    row.appendChild(wrap);
+    return row;
+  }
+
+  /* Minimal, safe rich text: escape everything, then code/bold/links. */
+  function escapeHtml(s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+  function renderRich(text) {
+    const frag = document.createDocumentFragment();
+    const escaped = escapeHtml(text);
+    const pattern = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(https?:\/\/[^\s<>"）)\]]+)/g;
+    let last = 0, match;
+    while ((match = pattern.exec(escaped))) {
+      if (match.index > last) frag.appendChild(document.createTextNode(unescapeEntities(escaped.slice(last, match.index))));
+      if (match[1]) { const c = el('code', '', match[1].slice(1, -1)); frag.appendChild(c); }
+      else if (match[2]) { const b = el('strong', '', match[2].slice(2, -2)); frag.appendChild(b); }
+      else {
+        const a = el('a', '', match[3]);
+        a.href = match[3]; a.target = '_blank'; a.rel = 'noopener noreferrer';
+        frag.appendChild(a);
+      }
+      last = pattern.lastIndex;
+    }
+    if (last < escaped.length) frag.appendChild(document.createTextNode(unescapeEntities(escaped.slice(last))));
+    return frag;
+  }
+  function unescapeEntities(s) {
+    const t = document.createElement('textarea');
+    t.innerHTML = s;
+    return t.value;
+  }
+
+  async function sendMessage(ev) {
+    if (ev) ev.preventDefault();
+    const input = $('#composer-input');
+    const text = input.value.trim();
+    if (!text || !state.room) return;
+    input.value = '';
+    autoGrow();
+    hideMention();
+    try {
+      const data = await api(`/api/rooms/${state.room.id}/messages`, { method: 'POST', body: { text } });
+      if (data.message && !state.messages.some((m) => m.id === data.message.id)) {
+        state.messages.push(data.message);
+        renderMessages(true);
+      }
+    } catch (_) {
+      input.value = text;
+    }
+  }
+
+  /* ---------------- composer & mentions ---------------- */
+  const input = $('#composer-input');
+  function autoGrow() {
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, 140) + 'px';
+  }
+  input.addEventListener('input', () => { autoGrow(); updateMention(); });
+  input.addEventListener('click', updateMention);
+  input.addEventListener('keydown', (ev) => {
+    if (state.mention.open) {
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        const n = state.mention.items.length;
+        state.mention.index = (state.mention.index + (ev.key === 'ArrowDown' ? 1 : n - 1)) % n;
+        renderMention();
+        return;
+      }
+      if (ev.key === 'Enter' || ev.key === 'Tab') {
+        ev.preventDefault();
+        pickMention(state.mention.index);
+        return;
+      }
+      if (ev.key === 'Escape') { hideMention(); return; }
+    }
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      sendMessage(ev);
+    }
+  });
+  $('#composer').addEventListener('submit', sendMessage);
+
+  function mentionQuery() {
+    const pos = input.selectionStart || 0;
+    const before = input.value.slice(0, pos);
+    const m = before.match(/[@＠]([^\s@＠]*)$/);
+    if (!m) return null;
+    return { start: pos - m[0].length, query: m[1] };
+  }
+
+  const ALL_ITEM = { id: '__all__', name: 'all', emoji: '👥', all: true };
+
+  function updateMention() {
+    const q = mentionQuery();
+    if (!q || !state.room || state.room.kind !== 'group') return hideMention();
+    const members = (state.room.members || []).filter((b) => b && b.enabled !== false);
+    const ql = (q.query || '').toLowerCase();
+    // "@all" stays at the top of the list: it starts a full two-round discussion.
+    const allWords = ['all', 'everyone', '所有人', '全部', '全員', '討論'];
+    const items = allWords.some((w) => w.includes(ql)) ? [ALL_ITEM] : [];
+    members.forEach((b) => {
+      if (!ql || b.name.toLowerCase().includes(ql)) items.push(b);
+    });
+    if (!items.length) return hideMention();
+    state.mention = { open: true, items, index: 0, start: q.start };
+    renderMention();
+  }
+
+  function renderMention() {
+    const pop = $('#mention-pop');
+    pop.textContent = '';
+    if (!state.mention.open) return pop.classList.add('hidden');
+    state.mention.items.forEach((b, i) => {
+      const btn = el('button', 'mention-item' + (i === state.mention.index ? ' active' : ''));
+      btn.type = 'button';
+      const av = el('span', 'avatar tiny', b.all ? '👥' : (b.emoji || '🤖'));
+      if (!b.all) { av.style.background = alpha(b.color, 0.18); av.style.color = b.color; }
+      btn.appendChild(av);
+      btn.appendChild(el('span', '', b.all ? '全員討論' : b.name));
+      btn.appendChild(el('small', '', b.all ? '@all ・ 2 輪' : '@' + b.name));
+      btn.addEventListener('mousedown', (ev) => { ev.preventDefault(); pickMention(i); });
+      pop.appendChild(btn);
+    });
+    pop.classList.remove('hidden');
+  }
+
+  function pickMention(i) {
+    const b = state.mention.items[i];
+    if (!b) return hideMention();
+    const pos = input.selectionStart || 0;
+    const before = input.value.slice(0, state.mention.start);
+    const after = input.value.slice(pos);
+    const insert = b.all ? '@all ' : `@${b.name} `;
+    input.value = before + insert + after;
+    const caret = before.length + insert.length;
+    input.setSelectionRange(caret, caret);
+    hideMention();
+    input.focus();
+    autoGrow();
+  }
+
+  function hideMention() {
+    state.mention.open = false;
+    $('#mention-pop').classList.add('hidden');
+  }
+
+  /* ---------------- status footer ---------------- */
+  function renderStatus() {
+    const dot = $('#status-dot');
+    const text = $('#status-text');
+    const bots = state.bots;
+    const ok = bots.filter((b) => b.status === 'ok').length;
+    const bad = bots.filter((b) => ['error', 'auth', 'timeout', 'gateway', 'unavailable'].includes(b.status)).length;
+    const unset = bots.filter((b) => !b.has_secret && b.kind !== 'demo').length;
+    dot.className = 'dot ' + (bad ? 'err' : ok ? 'ok' : 'warn');
+    text.textContent = `${ok} 個已連線` + (unset ? ` ・ ${unset} 個未設定` : '') + (bad ? ` ・ ${bad} 個異常` : '');
+  }
+
+  /* ---------------- settings ---------------- */
+  function openSettings() {
+    state.settingsOpen = true;
+    $('#settings-screen').classList.remove('hidden');
+    $('#version-text').textContent = 'MuseHub v' + (state.me ? state.me.version : '');
+    renderBots();
+    const form = $('#password-form');
+    if (form) form.reset();
+    const err = $('#pw-error'); if (err) err.textContent = '';
+    const ok = $('#pw-success'); if (ok) ok.classList.add('hidden');
+    renderPasswordMeta();
+  }
+
+  function renderPasswordMeta() {
+    const meta = $('#pw-meta');
+    if (!meta) return;
+    const me = state.me || {};
+    if (me.password_changed_at) {
+      const d = new Date(me.password_changed_at);
+      const when = Number.isNaN(d.getTime()) ? me.password_changed_at : d.toLocaleString();
+      meta.textContent = `上次在介面修改：${when}`;
+    } else {
+      meta.textContent = '目前使用伺服器設定的初始密碼，尚未在介面修改過。';
+    }
+  }
+  function closeSettings() {
+    state.settingsOpen = false;
+    $('#settings-screen').classList.add('hidden');
+  }
+
+  function renderBots() {
+    const list = $('#bot-list');
+    list.textContent = '';
+    state.bots.forEach((b) => {
+      const card = el('div', 'bot-card');
+      const av = el('span', 'avatar', b.emoji || '🤖');
+      av.style.background = alpha(b.color, 0.18); av.style.color = b.color;
+      card.appendChild(av);
+      const main = el('div', 'bot-main');
+      const nameRow = el('div', 'bot-name');
+      nameRow.appendChild(el('span', '', b.name));
+      nameRow.appendChild(el('span', 'chip ' + b.kind, KIND_LABEL[b.kind] || b.kind));
+      nameRow.appendChild(el('span', 'status-pill ' + (b.status || 'unknown'),
+        STATUS_LABEL[b.status] || b.status || '未測試'));
+      if (!b.enabled) nameRow.appendChild(el('span', 'chip', '已停用'));
+      main.appendChild(nameRow);
+      const bits = [];
+      if (b.kind === 'muse') bits.push(b.vm_id ? `VM ${b.vm_id}` : (b.has_secret ? 'Cookie 已儲存' : '尚未貼上 Cookie'));
+      if (b.kind === 'openai' || b.kind === 'gemini') bits.push(b.model || '未指定模型');
+      if (b.status_detail && !bits.includes(b.status_detail)) bits.push(b.status_detail);
+      main.appendChild(el('div', 'bot-sub', bits.join(' ・ ')));
+      card.appendChild(main);
+      const actions = el('div', 'bot-actions');
+      const testBtn = el('button', 'btn small', '測試');
+      testBtn.type = 'button';
+      testBtn.addEventListener('click', () => runTest(b.id, testBtn));
+      actions.appendChild(testBtn);
+      const editBtn = el('button', 'btn small', '編輯');
+      editBtn.type = 'button';
+      editBtn.addEventListener('click', () => openBotModal(b));
+      actions.appendChild(editBtn);
+      card.appendChild(actions);
+      list.appendChild(card);
+    });
+  }
+
+  async function runTest(botId, btn) {
+    if (btn) { btn.disabled = true; btn.textContent = '測試中…'; }
+    try {
+      const data = await api(`/api/bots/${botId}/test`, { method: 'POST', silent: true });
+      toast(data.result.detail || '連線成功', 4000);
+    } catch (err) {
+      toast(err.message || '連線失敗', 5000);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '測試'; }
+      await refreshBots();
+    }
+  }
+
+  function openBotModal(bot) {
+    state.modalCleanup = null;
+    const isNew = !bot;
+    const b = bot || { name: '', emoji: '🤖', color: '#6C8CFF', kind: 'muse', model: '', base_url: '', system_prompt: '', enabled: true, muse_session_mode: 'per_room', has_secret: false };
+    const modal = el('div');
+    modal.appendChild(el('h3', '', isNew ? '新增機器人' : `編輯 ${b.name}`));
+    modal.appendChild(el('p', 'sub', isNew ? 'Muse 帳號、OpenAI 相容 API 或 Gemini 都可以加入。' : '金鑰只會加密儲存在伺服器，不會再顯示。'));
+    const form = el('div', 'form-grid');
+
+    const row1 = el('div', 'form-row three');
+    row1.appendChild(field('頭像', inputEl('emoji-input', b.emoji, { maxlength: 4 })));
+    row1.appendChild(field('名稱', inputEl('name-input', b.name, { maxlength: 40, placeholder: '顯示名稱' })));
+    row1.appendChild(field('顏色', colorEl('color-input', b.color)));
+    form.appendChild(row1);
+
+    const kindField = el('label', 'field');
+    kindField.appendChild(el('span', '', '類型'));
+    const kindSel = el('select', 'kind-select');
+    Object.entries(KIND_LABEL).forEach(([v, label]) => {
+      const o = el('option', '', label + (v === 'demo' ? '（不需設定，可先試介面）' : ''));
+      o.value = v; if (v === b.kind) o.selected = true; kindSel.appendChild(o);
+    });
+    kindField.appendChild(kindSel);
+    form.appendChild(kindField);
+
+    const modelField = field('模型名稱', inputEl('model-input', b.model, { placeholder: '例如 gpt-4o-mini / gemini-2.5-flash' }));
+    const urlField = field('API 網址（Base URL）', inputEl('url-input', b.base_url, { placeholder: 'https://api.openai.com/v1' }));
+    form.appendChild(modelField); form.appendChild(urlField);
+
+    const loginField = museLoginSection(b, isNew);
+    form.appendChild(loginField);
+
+    const secretField = el('label', 'field');
+    const secretLabel = el('span', '', '');
+    secretField.appendChild(secretLabel);
+    const secretArea = el('textarea', 'secret');
+    secretArea.placeholder = '貼上 Cookie 或 API Key';
+    secretField.appendChild(secretArea);
+    const secretNote = el('p', 'form-note', '');
+    secretField.appendChild(secretNote);
+    form.appendChild(secretField);
+
+    const promptField = field('角色設定（系統提示，可留白）', (() => {
+      const t = el('textarea', 'secret');
+      t.style.minHeight = '90px';
+      t.value = b.system_prompt || '';
+      t.placeholder = '例如：你是嚴謹的技術顧問，回覆精簡、先給結論。';
+      t.classList.add('prompt-input');
+      return t;
+    })());
+    form.appendChild(promptField);
+
+    const sessionField = el('label', 'field');
+    sessionField.appendChild(el('span', '', 'Muse 對話模式'));    const sessionSel = el('select', 'session-select');
+    [['per_room', '每個聊天室用獨立 Muse 對話（建議）'], ['main', '全部聊天室共用 Muse 主對話']]
+      .forEach(([v, label]) => { const o = el('option', '', label); o.value = v; if (b.muse_session_mode === v) o.selected = true; sessionSel.appendChild(o); });
+    sessionField.appendChild(sessionSel);
+    sessionField.appendChild(el('p', 'form-note', '獨立對話會在各 Muse 帳號裡建立一個專屬 session，群聊與私聊不會互相干擾。'));
+    form.appendChild(sessionField);
+
+    const enabledField = el('label', 'radio-item');
+    const enabledCb = el('input'); enabledCb.type = 'checkbox'; enabledCb.checked = b.enabled !== false;
+    enabledCb.classList.add('enabled-input');
+    enabledField.appendChild(enabledCb);
+    const enabledText = el('div');
+    enabledText.appendChild(el('div', 'label', '啟用這個機器人'));
+    enabledText.appendChild(el('div', 'desc', '停用後不會出現在成員選單，也不會回覆。'));
+    enabledField.appendChild(enabledText);
+    form.appendChild(enabledField);
+
+    const result = el('div', 'test-result');
+    form.appendChild(result);
+    modal.appendChild(form);
+
+    function syncKind() {
+      const kind = kindSel.value;
+      const isMuse = kind === 'muse';
+      const isApi = kind === 'openai' || kind === 'gemini';
+      modelField.classList.toggle('hidden', !isApi);
+      urlField.classList.toggle('hidden', !isApi);
+      sessionField.classList.toggle('hidden', !isMuse);
+      loginField.classList.toggle('hidden', !isMuse);
+      secretField.classList.toggle('hidden', kind === 'demo');
+      if (isMuse) {
+        secretLabel.textContent = 'Muse Cookie';
+        secretArea.placeholder = 'hatch_sess=...; hatch_gw=...; datr=...（DevTools → Application → Cookies）';
+        secretNote.textContent = b.has_secret && !isNew ? '目前已儲存 Cookie；留白＝不變更，貼上新的＝覆蓋。' : '貼上 muse.ai 登入後的 Cookie，至少要含 hatch_sess。';
+      } else if (kind === 'openai') {
+        secretLabel.textContent = 'API Key';
+        secretArea.placeholder = 'sk-... 或 NVIDIA NIM 的 nvapi-...';
+        secretNote.textContent = b.has_secret && !isNew ? '已儲存；留白＝不變更。' : 'NVIDIA NIM 的 Base URL 是 https://integrate.api.nvidia.com/v1';
+        if (!b.base_url && isNew) urlField.querySelector('input').value = 'https://api.openai.com/v1';
+      } else if (kind === 'gemini') {
+        secretLabel.textContent = 'Gemini API Key';
+        secretArea.placeholder = 'AIza...（Google AI Studio）';
+        secretNote.textContent = b.has_secret && !isNew ? '已儲存；留白＝不變更。' : '模型預設 gemini-2.5-flash；Base URL 可留白。';
+        if (!b.model && isNew) modelField.querySelector('input').value = 'gemini-2.5-flash';
+      } else {
+        secretNote.textContent = '測試用回聲，不需金鑰。';
+      }
+    }
+    kindSel.addEventListener('change', syncKind);
+    syncKind();
+
+    const actions = el('div', 'form-actions');
+    if (!isNew) {
+      const del = el('button', 'btn danger small', '刪除');
+      del.type = 'button';
+      del.addEventListener('click', () => confirmDeleteBot(b));
+      actions.appendChild(del);
+    }
+    const cancel = el('button', 'btn ghost', '取消'); cancel.type = 'button';
+    cancel.addEventListener('click', closeModal);
+    actions.appendChild(cancel);
+    const save = el('button', 'btn primary', isNew ? '新增' : '儲存');
+    save.type = 'button';
+    save.addEventListener('click', async () => {
+      const payload = {
+        name: nameInput.value.trim(), emoji: emojiInput.value.trim() || '🤖',
+        color: colorInput.value, kind: kindSel.value,
+        model: modelInput.value.trim(), base_url: urlInput.value.trim(),
+        system_prompt: promptInput.value, enabled: enabledCb.checked,
+        muse_session_mode: sessionSel.value,
+      };
+      const secret = secretArea.value;
+      if (!payload.name) return toast('請填名稱');
+      if (isNew) {
+        if (secret) payload.secret = secret;
+        try {
+          await api('/api/bots', { method: 'POST', body: payload });
+          toast('已新增'); closeModal(); await refreshBots();
+        } catch (_) {}
+      } else {
+        if (secret) payload.secret = secret;
+        try {
+          await api(`/api/bots/${b.id}`, { method: 'PATCH', body: payload });
+          toast('已儲存'); closeModal(); await refreshBots();
+        } catch (_) {}
+      }
+    });
+    actions.appendChild(save);
+    const testBtn = el('button', 'btn small', '儲存並測試');
+    testBtn.type = 'button';
+    testBtn.addEventListener('click', async () => {
+      await save.click();
+      setTimeout(() => runTest(b.id, testBtn), 400);
+    });
+    if (!isNew) actions.appendChild(testBtn);
+    modal.appendChild(actions);
+
+    openModal(modal);
+    const emojiInput = modal.querySelector('.emoji-input');
+    const nameInput = modal.querySelector('.name-input');
+    const colorInput = modal.querySelector('.color-input');
+    const modelInput = modal.querySelector('.model-input');
+    const urlInput = modal.querySelector('.url-input');
+    const promptInput = modal.querySelector('.prompt-input');
+    const enabledInput = modal.querySelector('.enabled-input');
+    setTimeout(() => nameInput.focus(), 30);
+  }
+
+  function field(label, control) {
+    const wrap = el('label', 'field');
+    wrap.appendChild(el('span', '', label));
+    wrap.appendChild(control);
+    return wrap;
+  }
+
+  /* Email / password login: the server drives muse.ai in an isolated headless
+     Chromium and stores the cookie for this slot; the manual cookie box below
+     stays as the fallback. */
+  function museLoginSection(bot, isNew) {
+    const box = el('div', 'muse-login');
+    box.appendChild(el('div', 'muse-login-title', '📧 Email / 密碼登入（自動抓 Cookie）'));
+    if (isNew) {
+      box.appendChild(el('p', 'form-note', '先按下方按鈕建立這個槽位，之後再點「編輯」就能用 Email 自動登入。'));
+      return box;
+    }
+    box.appendChild(el('p', 'form-note',
+      '輸入這個槽位要用的 Muse 帳號 Email 或手機號碼，伺服器會用獨立的無頭瀏覽器登入，把驗證碼或密碼送給 muse.ai，成功後自動儲存 Cookie，不必自己開 F12。'));
+
+    const step1 = el('div', 'muse-login-row');
+    const idInput = inputEl('muse-id-input', '', {
+      placeholder: 'muse.ai 的 Email 或手機號碼', autocomplete: 'off', inputmode: 'email',
+    });
+    const startBtn = el('button', 'btn small', '寄送驗證碼 / 下一步');
+    startBtn.type = 'button';
+    step1.appendChild(idInput);
+    step1.appendChild(startBtn);
+    box.appendChild(step1);
+
+    const step2 = el('div', 'muse-login-row hidden');
+    const step2Label = el('span', 'muse-login-label', '');
+    const secretInput = el('input', 'muse-secret-input');
+    secretInput.type = 'password';
+    secretInput.autocomplete = 'one-time-code';
+    secretInput.inputMode = 'numeric';
+    const finishBtn = el('button', 'btn primary small', '完成登入並儲存');
+    finishBtn.type = 'button';
+    const cancelBtn = el('button', 'btn ghost small', '取消登入');
+    cancelBtn.type = 'button';
+    step2.appendChild(step2Label);
+    step2.appendChild(secretInput);
+    step2.appendChild(finishBtn);
+    step2.appendChild(cancelBtn);
+    box.appendChild(step2);
+
+    const msg = el('p', 'form-note muse-login-msg', '');
+    box.appendChild(msg);
+
+    let session = null;
+    const say = (text, bad) => {
+      msg.textContent = text || '';
+      msg.classList.toggle('bad', !!bad);
+    };
+
+    function resetStep2() {
+      session = null;
+      step2.classList.add('hidden');
+      secretInput.value = '';
+    }
+
+    startBtn.addEventListener('click', async () => {
+      const identifier = idInput.value.trim();
+      if (!identifier) return say('請先輸入 Email 或手機號碼。', true);
+      startBtn.disabled = true;
+      const label = startBtn.textContent;
+      startBtn.textContent = '登入中…';
+      say('正在開啟 muse.ai 登入頁（最多約 1 分鐘）…');
+      try {
+        const data = await api(`/api/bots/${bot.id}/muse-login/start`, {
+          method: 'POST', silent: true, body: { identifier },
+        });
+        session = data.login_session_id;
+        const isCode = data.step === 'code';
+        step2Label.textContent = isCode ? '輸入 6 碼驗證碼' : '輸入 Muse 密碼';
+        secretInput.type = isCode ? 'text' : 'password';
+        secretInput.inputMode = isCode ? 'numeric' : 'text';
+        secretInput.autocomplete = isCode ? 'one-time-code' : 'current-password';
+        secretInput.value = '';
+        step2.classList.remove('hidden');
+        say(data.message || '請輸入收到的驗證碼。');
+        setTimeout(() => secretInput.focus(), 50);
+      } catch (err) {
+        say(err.message || '無法開始登入，請稍後再試。', true);
+      } finally {
+        startBtn.disabled = false;
+        startBtn.textContent = label;
+      }
+    });
+
+    finishBtn.addEventListener('click', async () => {
+      if (!session) return say('請先按「寄送驗證碼 / 下一步」。', true);
+      const secret = secretInput.value.trim();
+      if (!secret) return say('請輸入驗證碼或密碼。', true);
+      finishBtn.disabled = true;
+      const label = finishBtn.textContent;
+      finishBtn.textContent = '登入中…';
+      say('正在送出並等待 muse.ai 回應（最多約 1 分鐘）…');
+      try {
+        const data = await api(`/api/bots/${bot.id}/muse-login/verify`, {
+          method: 'POST', silent: true, body: { login_session_id: session, secret },
+        });
+        session = null;
+        secretInput.value = '';
+        state.modalCleanup = null;
+        toast(`已自動登入並儲存 Cookie（${(data.cookies || []).join('、') || 'muse.ai'}）`, 5000);
+        closeModal();
+        await refreshBots();
+      } catch (err) {
+        say(err.message || '登入失敗，請再試一次。', true);
+        secretInput.select();
+      } finally {
+        finishBtn.disabled = false;
+        finishBtn.textContent = label;
+      }
+    });
+
+    cancelBtn.addEventListener('click', async () => {
+      const sid = session;
+      resetStep2();
+      say('已取消這次登入。');
+      if (sid) {
+        try {
+          await api(`/api/bots/${bot.id}/muse-login/cancel`, {
+            method: 'POST', silent: true, body: { login_session_id: sid },
+          });
+        } catch (_) {}
+      }
+    });
+
+    state.modalCleanup = () => {
+      if (!session) return;
+      const sid = session;
+      session = null;
+      api(`/api/bots/${bot.id}/muse-login/cancel`, {
+        method: 'POST', silent: true, body: { login_session_id: sid },
+      }).catch(() => {});
+    };
+    return box;
+  }
+  function inputEl(cls, value, attrs = {}) {
+    const n = el('input', cls);
+    n.value = value || '';
+    Object.entries(attrs).forEach(([k, v]) => n.setAttribute(k, v));
+    return n;
+  }
+  function colorEl(cls, value) {
+    const n = el('input', cls);
+    n.type = 'color';
+    n.value = /^#[0-9a-f]{6}$/i.test(value || '') ? value : '#6C8CFF';
+    return n;
+  }
+
+  function confirmDeleteBot(b) {
+    state.modalCleanup = null;
+    const modal = el('div');
+    modal.appendChild(el('h3', '', `刪除 ${b.name}？`));
+    modal.appendChild(el('p', 'sub', '這個機器人會從所有聊天室移除，其 Cookie／API Key 也會刪除。'));
+    const actions = el('div', 'form-actions');
+    const cancel = el('button', 'btn ghost', '取消'); cancel.type = 'button'; cancel.addEventListener('click', closeModal);
+    const del = el('button', 'btn danger', '刪除'); del.type = 'button';
+    del.addEventListener('click', async () => {
+      try { await api(`/api/bots/${b.id}`, { method: 'DELETE' }); closeModal(); toast('已刪除'); await refreshBots(); await refreshRooms(); } catch (_) {}
+    });
+    actions.appendChild(cancel); actions.appendChild(del);
+    modal.appendChild(actions);
+    openModal(modal);
+  }
+
+  /* ---------------- new chat ---------------- */
+  function openNewChat() {
+    state.modalCleanup = null;
+    const modal = el('div');
+    modal.appendChild(el('h3', '', '新增對話'));
+    const tabs = el('div', 'tabs');
+    const tabDirect = el('button', 'active', '1 對 1');
+    const tabGroup = el('button', '', '群組');
+    tabDirect.type = 'button'; tabGroup.type = 'button';
+    tabs.appendChild(tabDirect); tabs.appendChild(tabGroup);
+    modal.appendChild(tabs);
+    const body = el('div');
+    modal.appendChild(body);
+    let mode = 'direct';
+
+    function renderBody() {
+      body.textContent = '';
+      const enabled = state.bots.filter((b) => b.enabled);
+      if (!enabled.length) {
+        body.appendChild(el('p', 'hint', '尚無可用機器人。請先到「設定」新增或啟用。'));
+        return;
+      }
+      if (mode === 'direct') {
+        body.appendChild(el('p', 'sub', '選一位開始私人對話（同一位只會有一個對話）。'));
+        const list = el('div', 'member-pick');
+        list.style.flexDirection = 'column';
+        enabled.forEach((b) => {
+          const lab = el('label');
+          lab.style.width = '100%';
+          const cb = el('input'); cb.type = 'radio'; cb.name = 'direct-bot'; cb.value = b.id;
+          const av = el('span', 'avatar tiny', b.emoji || '🤖');
+          av.style.background = alpha(b.color, 0.18); av.style.color = b.color;
+          lab.appendChild(cb); lab.appendChild(av);
+          lab.appendChild(el('span', '', b.name));
+          lab.appendChild(el('small', 'muted', KIND_LABEL[b.kind] || b.kind));
+          list.appendChild(lab);
+        });
+        body.appendChild(list);
+      } else {
+        const nameField = field('群組名稱', inputEl('group-name', ''));
+        body.appendChild(nameField);
+        body.appendChild(el('p', 'form-note', '成員（至少一位）：'));
+        const list = el('div', 'member-pick');
+        enabled.forEach((b) => {
+          const lab = el('label');
+          const cb = el('input'); cb.type = 'checkbox'; cb.value = b.id;
+          const av = el('span', 'avatar tiny', b.emoji || '🤖');
+          av.style.background = alpha(b.color, 0.18); av.style.color = b.color;
+          lab.appendChild(cb); lab.appendChild(av); lab.appendChild(el('span', '', b.name));
+          list.appendChild(lab);
+        });
+        body.appendChild(list);
+        const autoField = el('label', 'field');
+        autoField.appendChild(el('span', '', '沒被 @ 點名時'));
+        const sel = el('select');
+        Object.entries(AUTO_LABEL).forEach(([v, label]) => { const o = el('option', '', label); o.value = v; sel.appendChild(o); });
+        autoField.appendChild(sel);
+        body.appendChild(autoField);
+      }
+      const actions = el('div', 'form-actions');
+      const cancel = el('button', 'btn ghost', '取消'); cancel.type = 'button'; cancel.addEventListener('click', closeModal);
+      const create = el('button', 'btn primary', '建立'); create.type = 'button';
+      create.addEventListener('click', async () => {
+        try {
+          if (mode === 'direct') {
+            const chosen = body.querySelector('input[name="direct-bot"]:checked');
+            if (!chosen) return toast('請選一位機器人');
+            const data = await api('/api/rooms', { method: 'POST', body: { kind: 'direct', bot_id: chosen.value } });
+            closeModal(); await refreshRooms(); openRoom(data.room.id);
+          } else {
+            const name = body.querySelector('.group-name').value.trim();
+            const picked = [...body.querySelectorAll('.member-pick input:checked')].map((c) => c.value);
+            if (!picked.length) return toast('請至少選一位成員');
+            const auto = body.querySelector('select') ? body.querySelector('select').value : 'none';
+            const data = await api('/api/rooms', { method: 'POST', body: { kind: 'group', name: name || '新群組', member_ids: picked, auto_mode: auto, default_bot_id: picked[0] } });
+            closeModal(); await refreshRooms(); openRoom(data.room.id);
+          }
+        } catch (_) {}
+      });
+      actions.appendChild(cancel); actions.appendChild(create);
+      body.appendChild(actions);
+    }
+
+    tabDirect.addEventListener('click', () => { mode = 'direct'; tabDirect.classList.add('active'); tabGroup.classList.remove('active'); renderBody(); });
+    tabGroup.addEventListener('click', () => { mode = 'group'; tabGroup.classList.add('active'); tabDirect.classList.remove('active'); renderBody(); });
+    renderBody();
+    openModal(modal);
+  }
+
+  /* ---------------- room settings ---------------- */
+  function openRoomMenu() {
+    if (!state.room) return;
+    state.modalCleanup = null;
+    const room = state.room;
+    const modal = el('div');
+    modal.appendChild(el('h3', '', room.kind === 'group' ? '群組設定' : '對話設定'));
+    const form = el('div', 'form-grid');
+    if (room.kind === 'group') {
+      form.appendChild(field('群組名稱', inputEl('room-title-input', room.name, { maxlength: 60 })));
+      const autoWrap = el('div', 'field');
+      autoWrap.appendChild(el('span', '', '沒被 @ 點名時'));
+      const radioList = el('div', 'radio-list');
+      const radios = {};
+      [['none', '不自動回', '只有 @ 點名時才回覆（預設，最省額度）'],
+       ['default', '指定預設成員回', '由下面選定的成員負責回覆'],
+       ['all', '全員輪流回', '每位成員依序各回一次'],
+       ['discuss', '自動討論（全員 2 輪）', '每位成員依序發言兩輪，第二輪會接續、補充或反駁前面的觀點']].forEach(([v, label, desc]) => {
+        const item = el('label', 'radio-item');
+        const r = el('input'); r.type = 'radio'; r.name = 'auto-mode'; r.value = v;
+        r.checked = (room.auto_mode || 'none') === v;
+        radios[v] = r;
+        item.appendChild(r);
+        const txt = el('div');
+        txt.appendChild(el('div', 'label', label));
+        txt.appendChild(el('div', 'desc', desc));
+        item.appendChild(txt);
+        radioList.appendChild(item);
+      });
+      autoWrap.appendChild(radioList);
+      form.appendChild(autoWrap);
+
+      const defField = el('label', 'field');
+      defField.appendChild(el('span', '', '預設回覆成員'));
+      const defSel = el('select');
+      defSel.classList.add('default-bot');
+      (room.members || []).forEach((b) => {
+        const o = el('option', '', b.name); o.value = b.id;
+        if (b.id === room.default_bot_id) o.selected = true;
+        defSel.appendChild(o);
+      });
+      defField.appendChild(defSel);
+      form.appendChild(defField);
+
+      const memberField = el('div', 'field');
+      memberField.appendChild(el('span', '', '成員'));
+      const list = el('div', 'member-pick');
+      state.bots.filter((b) => b.enabled).forEach((b) => {
+        const lab = el('label');
+        const cb = el('input'); cb.type = 'checkbox'; cb.value = b.id;
+        cb.checked = (room.member_ids || []).includes(b.id);
+        const av = el('span', 'avatar tiny', b.emoji || '🤖');
+        av.style.background = alpha(b.color, 0.18); av.style.color = b.color;
+        lab.appendChild(cb); lab.appendChild(av); lab.appendChild(el('span', '', b.name));
+        list.appendChild(lab);
+      });
+      memberField.appendChild(list);
+      form.appendChild(memberField);
+    } else {
+      form.appendChild(el('p', 'sub', '私人對話。若要加入更多 AI，請建立群組。'));
+    }
+    modal.appendChild(form);
+
+    const actions = el('div', 'form-actions');
+    const del = el('button', 'btn danger small', '刪除對話');
+    del.type = 'button';
+    del.addEventListener('click', async () => {
+      if (!confirm('確定刪除這個對話？訊息會一併刪除。')) return;
+      try {
+        await api(`/api/rooms/${room.id}`, { method: 'DELETE' });
+        closeModal(); closeChatOnMobile(); await refreshRooms();
+        toast('已刪除對話');
+      } catch (_) {}
+    });
+    actions.appendChild(del);
+    const cancel = el('button', 'btn ghost', '取消'); cancel.type = 'button'; cancel.addEventListener('click', closeModal);
+    actions.appendChild(cancel);
+    if (room.kind === 'group') {
+      const save = el('button', 'btn primary', '儲存'); save.type = 'button';
+      save.addEventListener('click', async () => {
+        const picked = [...modal.querySelectorAll('.member-pick input:checked')].map((c) => c.value);
+        if (!picked.length) return toast('至少需要一位成員');
+        const auto = modal.querySelector('input[name="auto-mode"]:checked');
+        const body = {
+          name: modal.querySelector('.room-title-input').value.trim() || '未命名群組',
+          auto_mode: auto ? auto.value : 'none',
+          default_bot_id: modal.querySelector('.default-bot').value,
+          member_ids: picked,
+        };
+        try {
+          const data = await api(`/api/rooms/${room.id}`, { method: 'PATCH', body });
+          state.room = data.room;
+          const i = state.rooms.findIndex((r) => r.id === room.id);
+          if (i >= 0) state.rooms[i] = data.room;
+          closeModal(); renderHeader(); renderRoomList(); toast('已儲存');
+        } catch (_) {}
+      });
+      actions.appendChild(save);
+    }
+    modal.appendChild(actions);
+    openModal(modal);
+  }
+
+  /* ---------------- modal plumbing ---------------- */
+  function openModal(node) {
+    const wrap = $('#modal');
+    wrap.textContent = '';
+    wrap.appendChild(node);
+    $('#modal-backdrop').classList.remove('hidden');
+  }
+  function closeModal() {
+    $('#modal-backdrop').classList.add('hidden');
+    const cleanup = state.modalCleanup;
+    state.modalCleanup = null;
+    if (cleanup) { try { cleanup(); } catch (_) {} }
+  }
+  $('#modal-backdrop').addEventListener('click', (ev) => { if (ev.target === $('#modal-backdrop')) closeModal(); });
+  document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { closeModal(); hideMention(); } });
+
+  /* ---------------- misc UI ---------------- */
+  function shortTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  function dayLabel(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const today = new Date();
+    const sameDay = d.toDateString() === today.toDateString();
+    if (sameDay) return '今天';
+    const yesterday = new Date(today.getTime() - 86400000);
+    if (d.toDateString() === yesterday.toDateString()) return '昨天';
+    return d.toLocaleDateString();
+  }
+  function alpha(hex, a) {
+    if (!/^#[0-9a-f]{6}$/i.test(hex || '')) return `rgba(124,108,255,${a})`;
+    const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
+    return `rgba(${r},${g},${b},${a})`;
+  }
+
+  /* ---------------- events ---------------- */
+  $('#btn-new-chat').addEventListener('click', openNewChat);
+  $('#btn-settings').addEventListener('click', openSettings);
+  $('#btn-settings-close').addEventListener('click', closeSettings);
+  $('#btn-add-bot').addEventListener('click', () => openBotModal(null));
+  $('#btn-back').addEventListener('click', closeChatOnMobile);
+  $('#btn-room-menu').addEventListener('click', openRoomMenu);
+  $('#chat-title-btn').addEventListener('click', openRoomMenu);
+  $('#room-search').addEventListener('input', renderRoomList);
+  $('#btn-status').addEventListener('click', openSettings);
+  $('#btn-logout').addEventListener('click', async () => {
+    try { await api('/api/logout', { method: 'POST' }); } catch (_) {}
+    location.reload();
+  });
+
+  $('#password-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const btn = $('#pw-submit');
+    const errNode = $('#pw-error');
+    const okNode = $('#pw-success');
+    const current = $('#pw-current').value;
+    const next = $('#pw-new').value;
+    const confirm = $('#pw-confirm').value;
+    errNode.textContent = '';
+    okNode.classList.add('hidden');
+    if (next !== confirm) { errNode.textContent = '兩次輸入的新密碼不一致。'; return; }
+    if (next.length < 6) { errNode.textContent = '新密碼至少需要 6 碼。'; return; }
+    if (!current) { errNode.textContent = '請先輸入目前密碼。'; return; }
+    btn.disabled = true;
+    const label = btn.textContent;
+    btn.textContent = '儲存中…';
+    try {
+      await api('/api/change-password', {
+        method: 'POST', silent: true, sessionExpiry: false,
+        body: { current_password: current, new_password: next, confirm_password: confirm },
+      });
+      $('#password-form').reset();
+      try { state.me = await api('/api/me', { silent: true }); } catch (_) {}
+      renderPasswordMeta();
+      okNode.textContent = '已更新登入密碼，下次登入請使用新密碼。';
+      okNode.classList.remove('hidden');
+      toast('登入密碼已更新');
+    } catch (err) {
+      errNode.textContent = err.message || '修改失敗，請稍後再試。';
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  });
+  $('#btn-stop').addEventListener('click', async () => {
+    if (!state.room) return;
+    try { await api(`/api/rooms/${state.room.id}/stop`, { method: 'POST' }); toast('已送出停止'); } catch (_) {}
+  });
+  $('#btn-discuss').addEventListener('click', async () => {
+    const room = state.room;
+    if (!room || room.kind !== 'group') return;
+    const isOn = (room.auto_mode || 'none') === 'discuss';
+    if (isOn) {
+      const prev = state.discussPrev.get(room.id);
+      state.discussPrev.delete(room.id);
+      await setAutoMode(room.id, prev && prev !== 'discuss' ? prev : 'none');
+    } else {
+      state.discussPrev.set(room.id, room.auto_mode || 'none');
+      await setAutoMode(room.id, 'discuss');
+    }
+  });
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+
+  boot();
+})();

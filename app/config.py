@@ -1,0 +1,89 @@
+"""Environment configuration for MuseHub."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name) or default)
+    except ValueError:
+        return default
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name) or default)
+    except ValueError:
+        return default
+
+
+@dataclass
+class Settings:
+    db_path: str = "/data/musehub.db"
+    password: str = ""
+    secret: str = ""
+    host: str = "0.0.0.0"
+    port: int = 8080
+    user_name: str = "使用者"
+    session_days: int = 30
+    muse_reply_timeout: float = 240.0
+    muse_poll_interval: float = 1.5
+    muse_quiet_seconds: float = 6.0
+    api_timeout: float = 300.0
+    history_limit: int = 50
+    max_bot_replies_per_turn: int = 20
+    muse_login_ttl: float = 300.0
+    allow_no_password: bool = False
+    cookie_secure: bool = field(default=None)  # type: ignore[assignment]
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        cert = os.getenv("HUB_COOKIE_SECURE")
+        s = cls(
+            db_path=os.getenv("MUSEHUB_DB") or os.getenv("HUB_DB_PATH") or "/data/musehub.db",
+            password=os.getenv("HUB_PASSWORD", "").strip(),
+            secret=os.getenv("HUB_SECRET", "").strip(),
+            host=os.getenv("HUB_HOST", "0.0.0.0"),
+            port=_int("HUB_PORT", _int("PORT", 8080)),
+            user_name=os.getenv("HUB_USER_NAME", "使用者").strip() or "使用者",
+            session_days=_int("HUB_SESSION_DAYS", 30),
+            muse_reply_timeout=_float("MUSE_REPLY_TIMEOUT", 240.0),
+            muse_poll_interval=_float("MUSE_POLL_INTERVAL", 1.5),
+            muse_quiet_seconds=_float("MUSE_QUIET_SECONDS", 6.0),
+            api_timeout=_float("API_REPLY_TIMEOUT", 300.0),
+            history_limit=_int("HUB_HISTORY_LIMIT", 50),
+            max_bot_replies_per_turn=_int("HUB_MAX_REPLIES", 20),
+            muse_login_ttl=_float("MUSE_LOGIN_TTL", 300.0),
+            allow_no_password=_bool("HUB_ALLOW_NO_PASSWORD", False),
+            cookie_secure=(None if cert is None else cert.strip().lower() in ("1", "true", "yes")),
+        )
+        if not s.password and not s.allow_no_password:
+            raise RuntimeError(
+                "HUB_PASSWORD 未設定。MuseHub 會把 Muse Cookie 與 API Key 保管在伺服器上，"
+                "必須設定登入密碼才能啟動（本機測試可設 HUB_ALLOW_NO_PASSWORD=1）。")
+        if not s.secret:
+            # Deriving from the password keeps restarts stable without an extra
+            # variable, but changing the password then makes stored secrets
+            # unreadable — documented in README.
+            s.secret = "password-derived:" + s.password
+        if not s.password:
+            s.password = "dev-open"
+        Path(s.db_path).parent.mkdir(parents=True, exist_ok=True)
+        return s
+
+    @property
+    def cookie_secure_effective(self) -> bool:
+        if self.cookie_secure is not None:
+            return self.cookie_secure
+        return bool(os.getenv("HUB_PUBLIC_URL", "").startswith("https://"))

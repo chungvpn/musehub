@@ -1,0 +1,270 @@
+# MuseHub
+
+**Self-hosted messaging hub for multiple Muse (muse.ai) accounts and any number of AI models
+(OpenAI-compatible APIs, NVIDIA NIM, Google Gemini).** Chat one-to-one like LINE or Telegram,
+or pull several AIs into one group room and address them with `@mentions`. Mobile-first PWA,
+password-protected, cookies and API keys encrypted at rest in a single SQLite file.
+
+> Not affiliated with Meta or muse.ai. It speaks a reverse-engineered, unversioned protocol,
+> which the service's terms may not permit — use it for personal purposes at your own risk.
+
+多帳號 **Muse（muse.ai）** ＋各家 AI（OpenAI 相容 API、NVIDIA NIM、Google Gemini）的
+自架通訊軟體。像 LINE／Telegram 一樣一對一私聊，也可以把多個 AI 拉進同一個群組，
+用 `@點名` 指定誰回話。
+
+- 手機優先的網頁介面，iPhone 可「加入主畫面」當 App（PWA）
+- 桌機雙欄配置、深／淺色自動切換
+- 後台管理 10 個 Muse 帳號名額 ＋任意數量 API 機器人，每個都有「測試連線」
+- 密碼登入保護，Cookie／API Key 加密儲存在伺服器
+- SQLite 單一檔案，備份就是複製 `data/musehub.db`
+- Docker（amd64／arm64）或純 Python（systemd）兩種部署方式
+
+---
+
+## 1. 部署（Docker，一個指令）
+
+```bash
+# 1) 取得專案
+git clone https://github.com/chungvpn/musehub.git
+cd musehub
+
+# 2) 建立設定檔（至少改 HUB_PASSWORD 與 HUB_SECRET）
+cp .env.example .env
+nano .env
+#   HUB_PASSWORD=你的長密碼
+#   HUB_SECRET=$(openssl rand -hex 32)
+
+# 3) 啟動（第一次會建置 image，ARM64 直接原生建置）
+docker compose up -d --build
+
+# 4) 看狀態
+docker compose ps
+curl -s http://127.0.0.1:8080/healthz
+```
+
+看到 `{"ok":true,...}` 就代表服務起來了。
+
+### 接上 Nginx Proxy Manager
+
+1. NPM → **Hosts → Proxy Hosts → Add Proxy Host**
+2. Domain：`musehub.example.com`（換成你自己的網域，記得在 DNS 加上 A 記錄指到主機）
+3. Scheme `http`、Forward Hostname 依 NPM 的執行方式擇一：
+   - NPM 在 Docker、與本服務同一個 network：`musehub`、Port `8080`
+   - 不同 network：主機 IP（例如 `172.17.0.1` 或 `172.22.0.1`）、Port `8080`
+   - 預設 `HUB_BIND=0.0.0.0`，NPM 用主機 IP（`172.17.0.1`、`172.22.0.1` 或對外 IP）即可連到
+   - 對外防火牆請只開 80／443，`8080` 不要對外開放
+4. 勾選 **Block Common Exploits**、SSL 選 **Request a new SSL Certificate**（Let's Encrypt）
+5. 存檔後開 `https://musehub.example.com`，輸入 `HUB_PASSWORD` 登入
+
+> WebSocket／SSE：本服務用 Server-Sent Events（`/api/events`），NPM 預設就會轉發；
+> 若你在進階設定加了 buffering，請把 `/api/events` 的 proxy buffering 關掉。
+
+### 不用 Docker 的備援做法
+
+```bash
+cd musehub
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+export HUB_PASSWORD='...' HUB_SECRET='...' MUSEHUB_DB="$PWD/data/musehub.db"
+uvicorn app.main:app --host 127.0.0.1 --port 8080
+```
+
+要常駐可參考 `deploy/musehub.service`（systemd）。
+
+---
+
+## 2. 第一次設定
+
+### 2-1 自動登入（Email 驗證碼／密碼，推薦）
+
+MuseHub 內建無頭瀏覽器登入，不用自己開 DevTools 抓 Cookie：
+
+1. ⚙ 設定 → 選一個 `Muse 0x` → **編輯**
+2. 在「📧 Email / 密碼登入（自動抓 Cookie）」輸入該帳號的 **Email 或手機號碼**
+3. 按「寄送驗證碼 / 下一步」，到信箱（含垃圾郵件）找 **6 碼驗證碼** 填入；
+   若該帳號有設密碼，欄位會改成「輸入 Muse 密碼」
+4. 按「完成登入並儲存」→ 系統自動把 `hatch_sess` 等 Cookie 加密存進這個槽位
+
+每個槽位各自使用完全隔離的瀏覽環境（等同各自一個 Chrome 設定檔），所以 10 個帳號互不干擾；
+驗證碼視窗閒置 5 分鐘會自動關閉，按「取消登入」也會立刻關掉。
+（此功能需要容器內有 Chromium；本專案的 Dockerfile 已安裝，只需要多一點建置時間與約 1 GB 映像空間。）
+
+### 2-2 手動貼 Cookie（備援）
+
+1. 瀏覽器登入 <https://muse.ai/>
+2. 打開 DevTools（F12）→ **Application → Cookies → https://muse.ai**
+3. 找到 `hatch_sess`、`hatch_gw`、`datr`（有 `hatch_vml`、
+   `hatch_native_auth_device` 也一起），組成一行：
+   `hatch_sess=...; hatch_gw=...; datr=...`
+   （也可以直接貼 cookie 匯出工具給的 JSON，或 Netscape `cookies.txt` 的內容，
+   系統會自動整理）
+4. MuseHub → ⚙ 設定 → 選一個 `Muse 0x` → **編輯** → 貼上 → **儲存並測試**
+5. 顯示「連線成功：VM ...」就完成。重複貼滿你要用的帳號。
+
+> Cookie 等於帳號登入權。只在 MuseHub 裡貼、不要傳給別人。
+> 失效時（多半是換 IP 或太久沒用）「測試」會顯示「Cookie 已失效」，重新匯出再貼一次即可。
+
+### 2-3 加入其他家的模型
+
+| 類型 | 需要填 | 說明 |
+|---|---|---|
+| OpenAI 相容 | Base URL、模型、API Key | 支援 OpenAI、OpenRouter、LM Studio、Ollama `/v1` 等 |
+| NVIDIA NIM | Base URL `https://integrate.api.nvidia.com/v1`、模型（例如 `meta/llama-3.1-70b-instruct`）、`nvapi-` Key | 免費額度即可用 |
+| Google Gemini | 模型（預設 `gemini-2.5-flash`）、`AIza...` Key | Google AI Studio 取得 |
+| 測試回聲 | 不用設定 | 先確認介面與群聊流程，不用花任何額度 |
+
+---
+
+## 3. 使用方式
+
+### 一對一
+右上「＋」→ **1 對 1** → 選一個機器人。同一個機器人只會有一個私人對話。
+
+### 群組
+右上「＋」→ **群組** → 取名、勾選成員、選「沒被 @ 點名時」的行為：
+
+| 模式 | 行為 |
+|---|---|
+| **不自動回**（預設） | 只有 `@某人` 時才回，最省額度 |
+| **指定預設成員回** | 沒點名時由指定成員回覆 |
+| **全員輪流回** | 每位成員依序各回一次（一輪，不會無限互回） |
+| **自動討論（全員 2 輪）** | 每位成員依序發言兩輪（A → B → A → B），第二輪會接續別人的觀點 |
+
+在輸入框打 `@` 會跳出成員清單，最上方是 **@all（全員討論 2 輪）**，點一下即可點名；
+輸入框旁的 `@all` 按鈕可一鍵插入。`@all` 或群組開啟「自動討論」時，每位成員會依序
+發言兩輪並帶入完整前後文；按 ■ 停止會立刻中斷還沒開始的輪次。
+機器人回覆時看到的是 `[發言者]: 內容` 形式的完整對話，
+所以它們能接續彼此的說法，但**只有你發言才會觸發回覆**，不會互相洗版。
+
+回覆跑到一半想停：輸入框左側的 ■ 按鈕（只停止，不會刪訊息）。
+
+### iPhone 加入主畫面
+Safari 開你的 MuseHub 網址（例如 `https://musehub.example.com`）→ 分享 → **加入主畫面**。
+之後從主畫面開啟就是全螢幕 App（有離線殼層，登入狀態會保留）。
+
+### 修改登入密碼
+右上「⚙ 設定」→ 最下方 **🔑 修改登入密碼**：輸入目前密碼、新密碼（至少 6 碼）、確認新密碼。
+新密碼以 PBKDF2-SHA256（20 萬輪＋隨機 salt）雜湊後存進 `data/musehub.db` 的 `kv` 表
+（`auth.password_hash`），優先於 `.env` 的 `HUB_PASSWORD`；
+所以 `docker compose up -d --build` 重建容器也不會還原成舊密碼，也不必把新密碼明文寫進 `.env`。
+想改回由 `.env` 決定：`sqlite3 data/musehub.db "DELETE FROM kv WHERE key LIKE 'auth.password%';"` 後重啟。
+
+---
+
+## 4. 設定項目（環境變數）
+
+| 變數 | 預設 | 說明 |
+|---|---|---|
+| `HUB_PASSWORD` | （必填） | 登入初始密碼；未設定會拒絕啟動。在設定頁改過密碼後，DB 內的雜湊優先 |
+| `HUB_SECRET` | 由密碼衍生 | 加密 Cookie／API Key 與簽署登入 cookie。**建議固定設定**，換掉後已存金鑰需重貼 |
+| `HUB_USER_NAME` | `使用者` | 對話中顯示的你的名稱 |
+| `MUSEHUB_DB` | `/data/musehub.db` | SQLite 路徑 |
+| `HUB_PORT_HOST` | `8080` | docker-compose 對外連接埠 |
+| `HUB_BIND` | `0.0.0.0` | 對外綁定位址；NPM 走 host network 時可改 `127.0.0.1` |
+| `HUB_UID`／`HUB_GID` | `1000` | 容器執行身分，需與 `data/` 擁有者一致（deploy.sh 自動填） |
+| `MUSE_REPLY_TIMEOUT` | `240` | 等 Muse 回覆的上限（秒） |
+| `MUSE_POLL_INTERVAL` | `1.5` | 讀取 Muse 對話的間隔（秒） |
+| `MUSE_QUIET_SECONDS` | `6` | 回覆安靜多久視為完成（秒） |
+| `HUB_HISTORY_LIMIT` | `50` | 送給模型的最後訊息數 |
+| `HUB_MAX_REPLIES` | `20` | 一則發言最多觸發幾個機器人（`@all`／自動討論不受此限，固定跑完 2 輪） |
+| `MUSE_LOGIN_TTL` | `300` | Email 自動登入的驗證碼視窗可閒置幾秒（逾時自動關閉） |
+| `HUB_PUBLIC_URL` | — | 對外網址；`https://` 開頭會讓 cookie 加上 Secure |
+| `HUB_ALLOW_NO_PASSWORD` | `0` | 只供本機測試，不建議在公開主機使用 |
+
+---
+
+## 5. 運作原理（Muse 直連協定）
+
+Muse 沒有公開 API。MuseHub 走的是社群逆向出來的網頁協定：
+
+```
+Cookie → POST muse.ai/api/auth/check   → access_token
+       → GET  muse.ai/api/session      → 你的個人 VM id
+       → POST muse.ai/api/hatch/token  → 一次性通道權杖
+       → wss://hatch.metaaivm.com/v1/noise  (Noise_XX_25519_AESGCM_SHA256)
+       → protobuf 封包 → VM 上的 /chat/stream、/chat/history、/session/start
+```
+
+- 每個 Muse 帳號一條加密通道，請求序列化避免互搶。
+- 每個聊天室透過 `/session/start` 建立**獨立的 Muse 對話**（可在機器人設定改成共用主對話）。
+- 回覆沒有 token 串流：`/chat/stream` 送出不等待，再輪詢 `/chat/history`，
+  把長出來的文字即時推給前端（所以是「一段一段」出現，不是逐字）。
+- 群組的 `@` 與自動回覆規則由本服務調度，Muse 端只看到整理好的對話。
+
+> 這是非官方協定，Meta 更新前端就可能失效；條款上屬灰色地帶，建議只作為個人使用。
+
+---
+
+## 6. 安全與維運
+
+- 服務前面一定要有 HTTPS（NPM + Let's Encrypt）；登入 cookie 為 `HttpOnly`，
+  在 `https` 下會加 `Secure`。
+- 所有 Cookie／API Key 以 `HUB_SECRET` 派生金鑰加密（Fernet）後才寫入 SQLite，
+  API 只回傳「是否已設定」，不會回傳內容。
+- 登入有速率限制（10 分鐘內 8 次失敗即鎖）；修改密碼同樣計入。
+- 在介面修改的密碼只存 PBKDF2 雜湊（不存明文）；目前密碼驗證失敗回 `401`，
+  新舊不一致或不足 6 碼回 `400`，且都需要登入 session 與 `X-MuseHub: 1` 標頭。
+- 寫入類 API 需要 `X-MuseHub: 1` 標頭（配合 `SameSite=Lax` 阻擋 CSRF）。
+- 備份：`cp data/musehub.db data/musehub.db.bak`（或整包 `data/`）。
+- 更新：解開新版本 → `docker compose up -d --build`，資料在 volume 裡不會動。
+- 日誌：`docker compose logs -f --tail=100`
+- 請維持**單一 process**（預設就是）；多 worker／多 replica 會讓即時事件與群組調度不同步。
+
+### 疑難排解
+
+| 症狀 | 原因與處理 |
+|---|---|
+| 測試顯示「Cookie 已失效」 | 重新登入 muse.ai、重新匯出 cookie（要有 `hatch_sess`） |
+| 「VM 暫時無法連上 / HTTP 502」 | Muse 的 VM 在休眠或重啟；系統會自動喚醒重試，稍後再試 |
+| 回覆很久沒出現 | 先看 `/healthz`；再看 `docker compose logs`。若帳號方案有限制，Muse 網頁上通常看得到該對話仍在執行 |
+| 群組沒人回 | 模式是「不自動回」且沒 `@`；打 `@成員名`、`@all`，或用「全員輪流回／自動討論」 |
+| 想清掉某個 Muse 對話 | 到 Muse 網頁刪除該 session，MuseHub 下次回覆會自動建新的 |
+| 換了 `HUB_SECRET` 後全部要重貼 | 這是預期行為；金鑰換了舊密文解不開 |
+
+---
+
+## 7. 開發與測試
+
+```bash
+pip install -r requirements.txt
+pip install pytest pytest-asyncio
+pytest -q
+```
+
+測試涵蓋：登入／cookie 簽章、Cookie 解析、Noise 握手與 framing（用假的 gateway
+跑真的 Noise + protobuf）、分塊回應重組、Muse 回覆輪詢與 session 建立、
+OpenAI／Gemini 串流解析、`@` 點名與群組調度、`@all`／自動討論的兩輪順序與
+停止中斷、只有自己的發言是 assistant 角色、完整前後文帶入、錯誤處理、停止回覆、
+Email 自動登入（以假 Playwright 驗證兩階段、驗證碼／密碼、取消與逾時清理）、
+預設 Playwright loader 真的交出可 `start()` 的 context manager（回歸測試，
+避免 1.2.0 把 `async_playwright` 函式本身當成 factory 而全部回 503）、
+手機輸入列的排版契約（自動討論膠囊獨自一排、輸入框／停止／送出同一排不換行、
+獨立 `@all` 按鈕已移除但 `@` 選單仍保留全員討論）、
+以及啟動 uvicorn 的即時伺服器煙霧測試。
+
+專案結構：
+
+```
+app/
+  main.py            FastAPI 路由（登入、bot/room CRUD、SSE）
+  hub.py             群組調度、提示組裝、事件匯流排
+  db.py              SQLite schema 與存取
+  security.py        密碼、session cookie、加密
+  muse/protocol.py   Muse Noise 通道（HTTPS bootstrap → WebSocket → protobuf）
+  muse/proto.py      以程式碼建構的 protobuf descriptor
+  muse/browser_login.py  無頭 Chromium Email／密碼登入 → 自動抓 Cookie
+  providers/         muse / openai 相容 / gemini / demo
+  static/            單頁前端（HTML/CSS/JS）＋ PWA
+tests/               154 個自動化測試
+```
+
+---
+
+## 8. 授權與致謝
+
+Muse 直連協定的實作參考並改寫自：
+
+- [nikships/muse-cli](https://github.com/nikships/muse-cli)（MIT, Copyright (c) 2026 Nik Ships）
+- [TriTue2011/muse2api](https://github.com/TriTue2011/muse2api)（MIT）
+
+本專案為個人自用工具，與 Meta／muse.ai 無關。使用前請自行評估服務條款風險。

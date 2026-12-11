@@ -1,0 +1,27 @@
+services:
+  musehub:
+    build: .
+    image: musehub:latest
+    container_name: musehub
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MUSEHUB_DB: /data/musehub.db
+    # Run as the host user that owns ./data, so SQLite can write the volume.
+    user: "${HUB_UID:-10001}:${HUB_GID:-10001}"
+    ports:
+      # Reachable from Nginx Proxy Manager on the same host. Keep the host
+      # firewall closed to 8080 from the internet (NPM terminates TLS).
+      - "${HUB_BIND:-0.0.0.0}:${HUB_PORT_HOST:-8080}:8080"
+    volumes:
+      - ./data:/data
+    # Chromium (headless login) is happier with more than Docker's 64 MB /dev/shm;
+    # the launch args also pass --disable-dev-shm-usage as a second layer.
+    shm_size: "512m"
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

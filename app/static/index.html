@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+<meta name="theme-color" content="#0f1218">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="MuseHub">
+<title>MuseHub</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<link rel="icon" href="/static/icons/icon-192.png">
+<link rel="stylesheet" href="/static/styles.css?v=1.2.3">
+</head>
+<body>
+
+<!-- ============ 登入 ============ -->
+<section id="login-screen" class="login-screen hidden">
+  <form id="login-form" class="login-card" autocomplete="off">
+    <div class="login-logo">🪐</div>
+    <h1>MuseHub</h1>
+    <p class="muted">多帳號 Muse ＋ 各家 AI 的通訊中心</p>
+    <label class="field">
+      <span>登入密碼</span>
+      <input id="login-password" type="password" inputmode="text" autocomplete="current-password"
+             placeholder="請輸入登入密碼" required>
+    </label>
+    <button class="btn primary block" type="submit" id="login-btn">登入</button>
+    <p id="login-error" class="error-text" role="alert"></p>
+  </form>
+</section>
+
+<!-- ============ 主畫面 ============ -->
+<div id="app" class="app hidden">
+  <aside id="sidebar" class="sidebar">
+    <header class="sidebar-head">
+      <div class="brand"><span class="brand-mark">🪐</span><span>MuseHub</span></div>
+      <div class="head-actions">
+        <button class="icon-btn" id="btn-new-chat" title="新增對話" aria-label="新增對話">＋</button>
+        <button class="icon-btn" id="btn-settings" title="設定" aria-label="設定">⚙</button>
+      </div>
+    </header>
+    <div class="search-row">
+      <input id="room-search" type="search" placeholder="搜尋對話" autocomplete="off">
+    </div>
+    <nav id="room-list" class="room-list" aria-label="對話列表"></nav>
+    <footer class="sidebar-foot">
+      <button class="foot-status" id="btn-status" type="button">
+        <span id="status-dot" class="dot"></span>
+        <span id="status-text">檢查連線中…</span>
+      </button>
+    </footer>
+  </aside>
+
+  <main id="chat-pane" class="chat-pane">
+    <div id="empty-state" class="empty-state">
+      <div class="empty-icon">💬</div>
+      <h2>選擇一個對話</h2>
+      <p class="muted">或按左上角「＋」開始新的 1 對 1 對話、建立群組。</p>
+    </div>
+
+    <div id="chat-view" class="chat-view hidden">
+      <header class="chat-head">
+        <button class="icon-btn back-btn" id="btn-back" aria-label="返回">‹</button>
+        <button class="chat-title" id="chat-title-btn" type="button">
+          <span id="chat-avatar" class="avatar sm">🤖</span>
+          <span class="chat-title-text">
+            <strong id="chat-name">—</strong>
+            <small id="chat-sub">—</small>
+          </span>
+        </button>
+        <div class="chat-head-actions">
+          <span id="typing-indicator" class="typing hidden">正在回覆…</span>
+          <button class="icon-btn" id="btn-room-menu" aria-label="聊天室設定">⋯</button>
+        </div>
+      </header>
+
+      <div id="messages" class="messages" role="log" aria-live="polite"></div>
+
+      <form id="composer" class="composer">
+        <div id="composer-tools" class="composer-tools hidden">
+          <button type="button" id="btn-discuss" class="discuss-btn" aria-pressed="false"
+                  title="全員自動討論 2 輪：每位成員依序發言兩次，第二輪會接續別人的觀點">💬 自動討論：關</button>
+        </div>
+        <div id="mention-pop" class="mention-pop hidden" role="listbox"></div>
+        <div id="composer-row" class="composer-row">
+          <textarea id="composer-input" rows="1" placeholder="輸入訊息，@ 點名機器人…"
+                    autocomplete="off" enterkeyhint="send"></textarea>
+          <button type="button" class="icon-btn stop-btn" id="btn-stop" title="停止回覆" hidden>■</button>
+          <button class="send-btn" type="submit" id="btn-send" aria-label="送出">↑</button>
+        </div>
+      </form>
+    </div>
+  </main>
+</div>
+
+<!-- ============ 設定 ============ -->
+<section id="settings-screen" class="sheet-screen hidden" aria-label="設定">
+  <header class="sheet-head">
+    <button class="icon-btn" id="btn-settings-close" aria-label="關閉">✕</button>
+    <h2>設定</h2>
+    <button class="btn small primary" id="btn-add-bot">新增機器人</button>
+  </header>
+  <div class="sheet-body">
+    <p class="hint">
+      貼上各 Muse 帳號的 Cookie 或 API Key。所有金鑰都加密存在伺服器上，只有登入後才看得到狀態。
+    </p>
+    <div id="bot-list" class="bot-list"></div>
+
+    <section class="settings-section" id="security-section" aria-labelledby="security-heading">
+      <h3 id="security-heading">🔑 修改登入密碼</h3>
+      <p class="hint">
+        新密碼會以雜湊（PBKDF2-SHA256）存在伺服器資料庫，不會以明文寫入設定檔；
+        修改後立即生效，容器更新或重建都不會還原成舊密碼。
+      </p>
+      <form id="password-form" class="form-grid password-form" autocomplete="off">
+        <label class="field">
+          <span>目前密碼</span>
+          <input id="pw-current" type="password" autocomplete="current-password"
+                 placeholder="輸入目前的登入密碼" maxlength="200" required>
+        </label>
+        <div class="form-row">
+          <label class="field">
+            <span>新密碼（至少 6 碼）</span>
+            <input id="pw-new" type="password" autocomplete="new-password"
+                   placeholder="至少 6 碼" minlength="6" maxlength="200" required>
+          </label>
+          <label class="field">
+            <span>確認新密碼</span>
+            <input id="pw-confirm" type="password" autocomplete="new-password"
+                   placeholder="再輸入一次新密碼" minlength="6" maxlength="200" required>
+          </label>
+        </div>
+        <div class="pw-actions">
+          <button class="btn primary" type="submit" id="pw-submit">修改登入密碼</button>
+          <span class="muted small" id="pw-meta"></span>
+        </div>
+        <p id="pw-error" class="error-text" role="alert"></p>
+        <p id="pw-success" class="success-text hidden" role="status"></p>
+      </form>
+    </section>
+    <div class="danger-zone">
+      <button class="btn ghost" id="btn-logout">登出</button>
+      <span class="muted small" id="version-text"></span>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 通用彈窗 ============ -->
+<div id="modal-backdrop" class="modal-backdrop hidden">
+  <div id="modal" class="modal" role="dialog" aria-modal="true"></div>
+</div>
+<div id="toast" class="toast hidden"></div>
+
+<script src="/static/app.js?v=1.2.3"></script>
+</body>
+</html>
