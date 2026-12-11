@@ -397,7 +397,10 @@ class Hub:
                     if updated:
                         self._publish_message(updated)
             if not text.strip() and room["id"] not in self._stop:
-                raise ProviderError("沒有收到任何回覆內容。", kind="empty")
+                # A generated image with no caption is still a valid reply.
+                current = self.db.get_message(handle["id"]) or {}
+                if not current.get("attachments"):
+                    raise ProviderError("沒有收到任何回覆內容。", kind="empty")
         except asyncio.CancelledError:
             self.db.update_message(handle["id"], status="cancelled", text=text)
             raise

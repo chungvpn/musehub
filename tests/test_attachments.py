@@ -118,6 +118,31 @@ def test_attachment_only_message_is_allowed(auth_client):
     assert r.json()["message"]["attachments"][0]["kind"] == "file"
 
 
+def test_image_only_reply_is_not_an_error(auth_client):
+    class ImageOnly:
+        async def stream(self, ctx):
+            await ctx.add_attachment(data=PNG, filename="out.png", mime="image/png")
+            return
+            yield ""  # pragma: no cover
+
+        async def test(self):
+            return {"ok": True, "detail": "ok"}
+
+        async def aclose(self):
+            return None
+
+    bot = make_bot(auth_client, "畫家")
+    install(auth_client.app, {bot["id"]: ImageOnly()})
+    room = make_room(auth_client, kind="direct", bot_id=bot["id"])
+    auth_client.post(f"/api/rooms/{room['id']}/messages", json={"text": "畫一張"})
+    assert wait_for(lambda: any(m["sender_type"] == "bot" and m["status"] == "done"
+                                for m in messages(auth_client, room["id"])))
+    reply = [m for m in messages(auth_client, room["id"]) if m["sender_type"] == "bot"][0]
+    assert reply["text"] == ""
+    assert reply["attachments"][0]["kind"] == "image"
+    assert reply["attachments"][0]["url"].startswith("/api/media/")
+
+
 def test_unknown_attachment_is_rejected(auth_client):
     bot = make_bot(auth_client, "Solo")
     room = make_room(auth_client, kind="direct", bot_id=bot["id"])
