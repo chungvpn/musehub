@@ -122,6 +122,9 @@ Q: 想換資料位置？
     MuseHub.exe --no-browser        不開視窗，只在這個終端機跑伺服器（除錯用）
     MuseHub.exe --version           只看版本
 
+（--help／--version 會在你下指令的那個命令提示字元視窗印出；資料夾裡也有
+ data\musehub.log 可以看啟動紀錄。）
+
 關閉：系統匣圖示右鍵 →「結束 MuseHub」。
 
 原始碼與完整說明：https://github.com/chungvpn/musehub

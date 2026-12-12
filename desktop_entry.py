@@ -283,6 +283,37 @@ def _ensure_std_streams() -> None:
         setattr(sys, name, _open_std_handle(handle_id) or _NullStream())
 
 
+def _attach_parent_console() -> bool:
+    """Borrow the terminal we were started from; a GUI build has no console.
+
+    Called for ``--version`` / ``--help`` only: without it those flags would
+    answer into nothing when typed in cmd.exe or PowerShell.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.AttachConsole.argtypes = [ctypes.c_uint32]
+        kernel32.AttachConsole.restype = ctypes.c_int
+        # ATTACH_PARENT_PROCESS; fails (harmlessly) when double-clicked.
+        if not kernel32.AttachConsole(ctypes.c_uint32(0xFFFFFFFF)):
+            return False
+        for name, handle_id in (("stdout", -11), ("stderr", -12), ("stdin", -10)):
+            stream = _open_std_handle(handle_id)
+            if stream is not None:
+                setattr(sys, name, stream)
+        # Keep the console's own encoding (cmd may be cp950) but never fail on a
+        # character it cannot draw.
+        for stream in (sys.stdout, sys.stderr):
+            with contextlib.suppress(Exception):
+                stream.reconfigure(errors="replace")
+        return True
+    except Exception:
+        return False
+
+
 def setup_log_file(data_dir: Path) -> Path | None:
     """Mirror everything the exe prints into ``data/musehub.log``."""
     global _LOG_PATH
@@ -869,9 +900,13 @@ def _serve_desktop(*, version: str, host: str, port: int, data_dir: Path,
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
     _ensure_std_streams()
+    if os.name == "nt" and any(a in ("-h", "--help", "--version") for a in argv):
+        # Answer where the user typed the flag, not into a missing console.
+        _attach_parent_console()
     enable_utf8_console()
+    args = build_parser().parse_args(argv)
 
     from app.main import VERSION
 
