@@ -109,15 +109,22 @@ async def test_falls_back_to_chrome_when_chromium_and_edge_are_missing():
 
 
 @pytest.mark.asyncio
-async def test_all_browsers_missing_is_a_traditional_chinese_unavailable_error():
+async def test_all_browsers_missing_is_a_short_traditional_chinese_error(caplog):
+    import logging
+
     manager = manager_for(RecordingChromium(missing={"chromium", "msedge", "chrome"}))
 
-    with pytest.raises(BrowserLoginUnavailable) as exc:
-        await manager._ensure_browser()
+    with caplog.at_level(logging.WARNING, logger="musehub.browser_login"):
+        with pytest.raises(BrowserLoginUnavailable) as exc:
+            await manager._ensure_browser()
 
     message = str(exc.value)
     assert exc.value.kind == "unavailable"
     assert "找不到可用的瀏覽器" in message
     assert "Edge" in message
     assert "手動貼 Cookie" in message
-    assert "Executable doesn't exist for chrome" in message
+    # Two lines at most: the executable paths belong in the log.
+    assert len(message) <= 45
+    assert "Executable doesn't exist" not in message
+    assert any("Executable doesn't exist" in record.getMessage()
+               for record in caplog.records)

@@ -16,7 +16,8 @@ from app.muse.browser_login import (
     IDENTIFIER_SELECTORS,
     LAUNCH_ARGS,
     LOGIN_URL,
-    USER_AGENT,
+    LINUX_USER_AGENT,
+    WEBDRIVER_INIT_SCRIPT,
     _wait_visible,
 )
 
@@ -26,8 +27,9 @@ async def main() -> None:
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True, args=list(LAUNCH_ARGS))
         context = await browser.new_context(
-            viewport={"width": 1280, "height": 900}, user_agent=USER_AGENT,
+            viewport={"width": 1280, "height": 900}, user_agent=LINUX_USER_AGENT,
             locale="zh-TW")
+        await context.add_init_script(WEBDRIVER_INIT_SCRIPT)
         page = await context.new_page()
         try:
             resp = await page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)

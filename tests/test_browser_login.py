@@ -6,9 +6,12 @@ without a network connection.
 """
 
 import asyncio
+import pathlib
+import re
 
 import pytest
 
+from app.muse import browser_login as bl
 from app.muse.browser_login import (
     CODE_SELECTORS,
     CONTINUE_SELECTORS,
@@ -28,8 +31,14 @@ PASSWORD = PASSWORD_SELECTORS[0]
 
 FAST = {
     "page_load_ms": 500,
+    "networkidle_ms": 5,
+    "hydrate_ms": 1,
+    "refill_pause_ms": 1,
     "identifier_ms": 60,
     "continue_click_ms": 60,
+    "retry_step_ms": 20,
+    "retry_click_ms": 20,
+    "nudge_step_ms": 5,
     "step_ms": 60,
     "code_choice_ms": 30,
     "code_choice_step_ms": 30,
@@ -71,6 +80,17 @@ class FakeLocator:
 
     async def fill(self, value):
         self.page.fills.append((self.selector, self.index, value))
+        self.page.values[(self.selector, self.index)] = value
+        if self.selector in self.page.clear_once:
+            # React hydration takes the field over and wipes what was typed.
+            self.page.clear_once.discard(self.selector)
+            self.page.values[(self.selector, self.index)] = ""
+
+    async def press_sequentially(self, value, timeout=None):
+        await self.fill(value)
+
+    async def input_value(self, timeout=None):
+        return self.page.values.get((self.selector, self.index), "")
 
     async def press(self, key):
         self.page.presses.append((self.selector, key))
@@ -93,9 +113,18 @@ class FakePage:
         self.presses = []
         self.body_text = ""
         self.fail_goto = None
+        self.values = {}
+        self.clear_once = set()
+        self.swallow_first = set()
+        self.load_states = []
+        self.goto_kwargs = None
 
     def handle_click(self, selector):
         self.clicks.append(selector)
+        if selector in self.swallow_first:
+            # The click lands before React attached its handler: nothing happens.
+            self.swallow_first.discard(selector)
+            return
         if selector in self.boxes_after:
             self.boxes = self.boxes_after[selector]
             self.visible = set()
@@ -111,7 +140,11 @@ class FakePage:
         if self.fail_goto:
             raise RuntimeError(self.fail_goto)
         self.url = url
+        self.goto_kwargs = {"wait_until": wait_until, "timeout": timeout}
         self.visible = {IDENT, CONTINUE}
+
+    async def wait_for_load_state(self, state, timeout=None):
+        self.load_states.append(state)
 
 
 class FakeContext:
@@ -120,6 +153,10 @@ class FakeContext:
         self.closed = False
         self.cookies_value = list(cookies or [])
         self.cookie_urls = None
+        self.init_scripts = []
+
+    async def add_init_script(self, script):
+        self.init_scripts.append(script)
 
     async def new_page(self):
         return self.page
@@ -230,7 +267,9 @@ async def test_start_detects_code_step():
     assert manager.active_count() == 1
     # isolated context was created with its own viewport / UA / locale
     assert browser.kwargs["locale"] == "zh-TW"
-    assert "user_agent" in browser.kwargs
+    # This machine is Linux: Playwright's own Chromium announces
+    # "HeadlessChrome", so the plain Linux string is used here instead.
+    assert "X11; Linux" in browser.kwargs["user_agent"]
     assert "--no-sandbox" in _pw.launch_kwargs["args"]
     assert "--disable-dev-shm-usage" in _pw.launch_kwargs["args"]
 
@@ -244,6 +283,116 @@ async def test_start_detects_password_step():
 
     assert result["step"] == "password"
     assert "密碼" in result["message"]
+
+
+# --------------------------------------------------------------------------- #
+# v1.4.2 — Windows kept getting a login form whose Continue did nothing
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.asyncio
+async def test_windows_keeps_the_browsers_native_user_agent(monkeypatch):
+    """Edge/Chrome on Windows must not be told it is a Linux browser."""
+    monkeypatch.setattr(bl, "_PLATFORM_IS_WINDOWS", True)
+    manager, page, _context, browser, _pw = build()
+    page.transitions[CONTINUE] = {CODE}
+
+    result = await manager.start(bot_id="bot1", identifier="someone@example.com")
+
+    assert result["step"] == "code"
+    assert "user_agent" not in browser.kwargs
+    assert browser.kwargs["locale"] == "zh-TW"
+    assert browser.kwargs["viewport"] == {"width": 1280, "height": 900}
+
+
+@pytest.mark.asyncio
+async def test_start_hides_webdriver_and_waits_for_hydration():
+    manager, page, context, _browser, _pw = build()
+    page.transitions[CONTINUE] = {CODE}
+
+    await manager.start(bot_id="bot1", identifier="someone@example.com")
+
+    assert any("webdriver" in script for script in context.init_scripts)
+    assert page.goto_kwargs["wait_until"] == "load"
+    assert "networkidle" in page.load_states
+
+
+@pytest.mark.asyncio
+async def test_start_refills_when_hydration_clears_the_identifier():
+    """React wipes the field right after it was filled: type it again."""
+    manager, page, _context, _browser, _pw = build()
+    page.transitions[CONTINUE] = {CODE}
+    page.clear_once.add(IDENT)
+
+    result = await manager.start(bot_id="bot1", identifier="someone@example.com")
+
+    assert result["step"] == "code"
+    attempted = [f for f in page.fills if f[0] == IDENT]
+    assert len(attempted) == 2
+    assert page.values[(IDENT, None)] == "someone@example.com"
+
+
+@pytest.mark.asyncio
+async def test_start_nudges_continue_when_react_missed_the_first_click():
+    manager, page, _context, _browser, _pw = build()
+    page.transitions[CONTINUE] = {CODE}
+    page.swallow_first.add(CONTINUE)
+
+    result = await manager.start(bot_id="bot1", identifier="someone@example.com")
+
+    assert result["step"] == "code"
+    assert page.clicks.count(CONTINUE) >= 2
+
+
+KINDS = {"error", "page", "auth", "expired", "unavailable", "network"}
+
+
+def test_every_error_message_fits_two_lines():
+    """Mason's rule: the red text stays short; the detail goes to the log."""
+    source = pathlib.Path(bl.__file__).read_text(encoding="utf-8")
+    blocks = re.findall(r"raise BrowserLogin(?:Error|Unavailable)\((.*?)\)",
+                        source, re.S)
+    assert blocks
+    for block in blocks:
+        shown = "".join(part for part in re.findall(r'"([^"]*)"', block)
+                        if part not in KINDS)
+        assert len(shown) <= 45, shown
+        assert "\n" not in shown
+    assert len(str(BrowserLoginUnavailable())) <= 45
+
+
+def test_code_selectors_cover_localised_and_fixed_length_fields():
+    for selector in ('input[aria-label*="驗證碼"]',
+                     'input[aria-label*="安全碼"]',
+                     'input[aria-label*="コード"]',
+                     'input[placeholder*="驗證碼"]',
+                     'input[aria-label*="code" i]',
+                     'input[placeholder*="code" i]',
+                     'input[maxlength="6"]'):
+        assert selector in CODE_SELECTORS
+
+
+@pytest.mark.asyncio
+async def test_first_page_failure_stays_short_and_logs_the_page_text(caplog):
+    """The marketing copy the user saw belongs in the log, not the dialog."""
+    import logging
+
+    manager, page, context, _browser, _pw = build()
+    page.transitions[CONTINUE] = set()
+    page.body_text = ("登入 Muse，能為你完成各項任務的 AI Muse "
+                      "手機號碼或電子郵件地址 (必填) 繼續")
+
+    with caplog.at_level(logging.WARNING, logger="musehub.browser_login"):
+        with pytest.raises(BrowserLoginError) as exc:
+            await manager.start(bot_id="bot1", identifier="muse@ooxxoo.net")
+
+    message = str(exc.value)
+    assert exc.value.kind == "page"
+    assert "未進入下一步" in message
+    assert "手動貼 Cookie" in message
+    assert "手機號碼或電子郵件地址" not in message
+    assert any("手機號碼或電子郵件地址" in record.getMessage()
+               for record in caplog.records)
+    assert context.closed is True
 
 
 @pytest.mark.asyncio
@@ -268,7 +417,7 @@ async def test_start_closes_context_when_login_field_missing():
     with pytest.raises(BrowserLoginError) as exc:
         await manager.start(bot_id="bot1", identifier="someone@example.com")
     assert exc.value.kind == "page"
-    assert "防機器人" in str(exc.value)
+    assert "登入欄位" in str(exc.value)
     assert context.closed is True
     assert manager.active_count() == 0
 
