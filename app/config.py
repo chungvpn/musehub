@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import paths
+
 
 def _bool(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
@@ -55,8 +57,14 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         cert = os.getenv("HUB_COOKIE_SECURE")
+        # Docker/systemd deployments keep the historical /data default; a
+        # double-clicked MuseHub.exe must not try to create C:\data, so its
+        # database lives in <exe folder>/data (see app/paths.py).
+        default_db = os.getenv("MUSEHUB_DB") or os.getenv("HUB_DB_PATH")
+        if not default_db:
+            default_db = str(paths.default_db_path()) if paths.is_frozen() else "/data/musehub.db"
         s = cls(
-            db_path=os.getenv("MUSEHUB_DB") or os.getenv("HUB_DB_PATH") or "/data/musehub.db",
+            db_path=default_db,
             password=os.getenv("HUB_PASSWORD", "").strip(),
             secret=os.getenv("HUB_SECRET", "").strip(),
             host=os.getenv("HUB_HOST", "0.0.0.0"),
@@ -96,6 +104,16 @@ class Settings:
 
     @property
     def cookie_secure_effective(self) -> bool:
+        """Force ``Secure`` on the session cookie, or leave it to the request.
+
+        * ``HUB_COOKIE_SECURE=1`` → always Secure (online deployment behind TLS);
+        * ``HUB_COOKIE_SECURE=0`` / unset → the request decides, which is what
+          makes the same build work both at ``https://hub.example.com`` and at
+          ``http://192.168.1.23:8080`` from a phone on the same Wi-Fi.
+
+        A ``https://`` ``HUB_PUBLIC_URL`` still turns it on for deployments that
+        set that variable (main.py logs the decision at startup).
+        """
         if self.cookie_secure is not None:
             return self.cookie_secure
         return bool(os.getenv("HUB_PUBLIC_URL", "").startswith("https://"))

@@ -20,6 +20,47 @@ password-protected, cookies and API keys encrypted at rest in a single SQLite fi
 - 密碼登入保護，Cookie／API Key 加密儲存在伺服器
 - SQLite 單一檔案，備份就是複製 `data/musehub.db`
 - Docker（amd64／arm64）或純 Python（systemd）兩種部署方式
+- Windows 單檔執行檔 `MuseHub.exe`（雙擊即用、手機掃 QR Code 就能連）
+
+---
+
+## Windows 桌面版（下載執行檔，雙擊就用）
+
+不想碰 Docker 或 Python 的話，用預先編譯好的單檔版本：
+
+1. 到 [Releases › windows-latest](https://github.com/chungvpn/musehub/releases/tag/windows-latest)
+   下載 `MuseHub-win64.zip`，解壓縮到一個你寫得進去的資料夾（不要放 `C:\Program Files`）。
+2. 雙擊 `MuseHub.exe`。第一次啟動會自動產生 `.env` 與一組隨機密碼，終端機印出：
+
+   ```
+     本機開啟：  http://127.0.0.1:8080
+     手機開啟：  http://192.168.1.23:8080
+     登入密碼：  K7QF-3M9P-XR2D-8TZW
+   ```
+
+   下面就是同一個手機網址的 **QR Code**，用相機掃一下就能開；電腦上的瀏覽器也會自動打開。
+3. 手機連同一個 Wi-Fi → 掃 QR Code（或直接輸入上面網址）→ 輸入密碼。
+   第一次開啟若跳出 Windows 防火牆通知，請勾「私人網路」再按「允許存取」。
+4. iPhone 可 Safari → 分享 → 加入主畫面，當 App 用。
+
+資料都放在執行檔旁邊：`.env`（密碼／加密金鑰）與 `data\`（`musehub.db`、`uploads\`）。
+**備份＝複製整個資料夾**，換電腦也是整包搬過去。
+
+| 需求 | 做法 |
+|---|---|
+| 換連接埠 | `MuseHub.exe --port 8081`（或設 `HUB_PORT`） |
+| 只給本機用 | `MuseHub.exe --host 127.0.0.1` |
+| 換資料位置 | `MuseHub.exe --data-dir D:\MuseHubData`（或 `HUB_DATA_DIR`） |
+| 不自動開瀏覽器 | `MuseHub.exe --no-browser`（或 `HUB_NO_BROWSER=1`） |
+| 重新產生密碼 | 刪掉 `.env` 再啟動（舊資料庫仍可用，登入密碼回到 `.env` 的設定） |
+| 開機自動啟動 | Win+R → `shell:startup` → 放 exe 的捷徑 |
+
+Muse 的 Email 自動登入在 Windows 上會驅動系統內建的 **Microsoft Edge**（其次 Google
+Chrome），所以執行檔不必內建 200 MB 的 Chromium；兩者都沒有時才提示改用手動貼 Cookie。
+
+`MuseHub.exe` 由 GitHub Actions 在 `windows-latest` 上編譯：跑完測試、用 PyInstaller
+打包，再**在 runner 上實際啟動 exe 並呼叫 `http://127.0.0.1:8080/healthz`**，通過才發佈
+（`.github/workflows/build-windows.yml`）。
 
 ---
 
@@ -201,6 +242,11 @@ Safari 開你的 MuseHub 網址（例如 `https://musehub.example.com`）→ 分
 | `MUSE_LOGIN_TTL` | `300` | Email 自動登入的驗證碼視窗可閒置幾秒（逾時自動關閉） |
 | `HUB_PUBLIC_URL` | — | 對外網址；`https://` 開頭會讓 cookie 加上 Secure |
 | `HUB_ALLOW_NO_PASSWORD` | `0` | 只供本機測試，不建議在公開主機使用 |
+| `HUB_PORT` | `8080` | 桌面版監聽的連接埠（也可用 `--port`；Docker 用 `HUB_PORT_HOST`） |
+| `HUB_NO_BROWSER` | `0` | 桌面版設 `1` 不自動開瀏覽器 |
+| `HUB_DATA_DIR` | `<exe 旁的 data>` | 桌面版資料夾（資料庫、上傳檔）；也可用 `--data-dir` |
+| `HUB_ENV_FILE` | `<exe 旁的 .env>` | 桌面版讀寫的設定檔位置 |
+| `HUB_COOKIE_SECURE` | 依請求 | `1` 強制 session cookie 加 `Secure`；留空＝HTTPS 請求才加，區網 `http://192.168.x.x` 才登得進去 |
 
 ---
 
@@ -264,6 +310,19 @@ pip install pytest pytest-asyncio
 pytest -q
 ```
 
+Windows 執行檔（需在 Windows 上執行，或交給 GitHub Actions）：
+
+```powershell
+python -m pip install pyinstaller
+python -m PyInstaller --noconfirm --clean packaging/musehub.spec   # → dist\MuseHub.exe
+.\dist\MuseHub.exe                                                # 雙擊效果相同
+.\dist\MuseHub.exe --version
+```
+
+不想自己編譯也可以推上 GitHub，`.github/workflows/build-windows.yml` 會在
+`windows-latest` 上跑測試、編譯、啟動 exe 打 `/healthz`，再把 `MuseHub-win64.zip`
+發佈到 release `windows-latest`。
+
 測試涵蓋：登入／cookie 簽章、Cookie 解析、Noise 握手與 framing（用假的 gateway
 跑真的 Noise + protobuf）、分塊回應重組、Muse 回覆輪詢與 session 建立、
 OpenAI／Gemini 串流解析、`@` 點名與群組調度、`@all`／自動討論的兩輪順序與
@@ -274,12 +333,16 @@ Email 自動登入（以假 Playwright 驗證兩階段、驗證碼／密碼、�
 手機輸入列的排版契約（自動討論膠囊獨自一排、輸入框／停止／送出同一排不換行、
 獨立 `@all` 按鈕已移除但 `@` 選單仍保留全員討論）、
 以及啟動 uvicorn 的即時伺服器煙霧測試。
+桌面版另有：區網 HTTP 下 session cookie 不加 `Secure`（https 時加、`HUB_COOKIE_SECURE`
+可強制）、`sys.frozen` 時 `app/static` 與 `data/` 的路徑解析、零設定 `.env` 產生、
+區網 IP 偵測與 QR Code、以及 Chromium→Edge→Chrome 的瀏覽器退階鏈。
 
 專案結構：
 
 ```
 app/
   main.py            FastAPI 路由（登入、bot/room CRUD、SSE）
+  paths.py           原始碼／PyInstaller 共用：static 與 data/ 的路徑解析
   hub.py             群組調度、提示組裝、事件匯流排
   db.py              SQLite schema 與存取
   security.py        密碼、session cookie、加密
@@ -288,7 +351,10 @@ app/
   muse/browser_login.py  無頭 Chromium Email／密碼登入 → 自動抓 Cookie
   providers/         muse / openai 相容 / gemini / demo
   static/            單頁前端（HTML/CSS/JS）＋ PWA
-tests/               194 個自動化測試（另含 1 個需真實 Chromium 的手機畫面測試）
+desktop_entry.py     桌面版入口：零設定 .env、區網網址、QR Code、uvicorn
+packaging/           PyInstaller spec、Windows 圖示、壓縮檔內的使用說明
+.github/workflows/   Windows 編譯＋實機 smoke test
+tests/               225 個自動化測試（另含 1 個需真實 Chromium 的手機畫面測試）
 ```
 
 ---

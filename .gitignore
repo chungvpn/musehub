@@ -47,3 +47,8 @@ htmlcov/
 .DS_Store
 Thumbs.db
 *.swp
+
+# --- PyInstaller / Windows build ---
+build/
+dist/
+*.manifest

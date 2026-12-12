@@ -19,12 +19,15 @@ from .hub import EventBus, Hub
 from .muse.browser_login import BrowserLoginError, BrowserLoginManager
 from .muse.cookies import CookieParseError, parse_cookies
 from .muse.errors import MuseError
+from .paths import static_dir
 from .providers import KINDS, ProviderRegistry
 from .providers.base import ProviderError
 from .security import MIN_PASSWORD_LENGTH, SESSION_COOKIE, Security
 
 BASE_DIR = Path(__file__).resolve().parent
-STATIC_DIR = BASE_DIR / "static"
+# Frozen (.exe) builds keep the front-end under sys._MEIPASS/app/static; both
+# layouts resolve through app/paths.py.
+STATIC_DIR = static_dir()
 VERSION = "1.3.2"
 
 
@@ -36,8 +39,20 @@ def _client_ip(request: Request) -> str:
 
 
 def _wants_https(request: Request) -> bool:
+    """Is the browser talking to us over TLS (directly or via a proxy)?"""
     proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-    return proto.split(",")[0].strip() == "https"
+    return proto.split(",")[0].strip().lower() == "https"
+
+
+def _session_cookie_secure(settings: Settings, request: Request) -> bool:
+    """Decide ``Secure`` per request so LAN ``http://`` logins are not dropped.
+
+    The cookie jar of every browser refuses to store a ``Secure`` cookie that
+    arrived over plain HTTP, which would silently make the login form loop on a
+    phone opening ``http://192.168.x.x:8080``. An explicit
+    ``HUB_COOKIE_SECURE``/``HUB_PUBLIC_URL=https://`` still forces it on.
+    """
+    return bool(settings.cookie_secure_effective or _wants_https(request))
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -187,7 +202,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         token = security.issue_session()
         response.set_cookie(
             SESSION_COOKIE, token, max_age=security.session_seconds, httponly=True,
-            samesite="lax", secure=(settings.cookie_secure_effective or _wants_https(request)),
+            samesite="lax", secure=_session_cookie_secure(settings, request),
             path="/")
         return {"ok": True, "user_name": settings.user_name}
 

@@ -114,6 +114,13 @@ LAUNCH_ARGS: tuple[str, ...] = (
     "--no-default-browser-check",
 )
 
+# Browsers to try, in order. ``None`` means Playwright's own Chromium (what a
+# Linux container installs with ``playwright install chromium``); the channels
+# use a browser that is already installed on the machine — every Windows 10/11
+# has Microsoft Edge, many have Chrome — so a single-file MuseHub.exe does not
+# have to carry the ~200 MB Chromium download.
+CHANNEL_CANDIDATES: tuple[str | None, ...] = (None, "msedge", "chrome")
+
 USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
@@ -158,6 +165,11 @@ def _default_loader() -> Any:
             "伺服器沒有安裝無頭瀏覽器（Playwright Chromium），自動登入暫時無法使用；"
             "請改用下方手動貼 Cookie。") from exc
     return async_playwright()
+
+
+def _short(exc: BaseException, limit: int = 180) -> str:
+    text = " ".join(str(exc).split())
+    return text[:limit]
 
 
 # --------------------------------------------------------------------------- #
@@ -304,6 +316,8 @@ class BrowserLoginManager:
             self._t.update({k: v for k, v in timeouts.items() if k in self._t})
         self._pw: Any = None
         self._browser: Any = None
+        # Which browser actually served the login: "chromium", "msedge" or "chrome".
+        self.channel: str = ""
         self._launch_lock = asyncio.Lock()
         self._sessions: dict[str, LoginSession] = {}
         self._sweeper: asyncio.Task | None = None
@@ -331,8 +345,7 @@ class BrowserLoginManager:
                     log.exception("playwright start failed")
                     raise BrowserLoginUnavailable() from exc
             try:
-                self._browser = await self._pw.chromium.launch(
-                    headless=self.headless, args=list(LAUNCH_ARGS))
+                self._browser = await self._launch_browser(self._pw)
             except BrowserLoginError:
                 raise
             except Exception as exc:
@@ -340,6 +353,33 @@ class BrowserLoginManager:
                     f"無法啟動無頭瀏覽器：{exc}。請確認容器已安裝 Chromium。",
                     kind="unavailable") from exc
             return self._browser
+
+    async def _launch_browser(self, pw: Any) -> Any:
+        """Launch the first browser that works: Chromium → Edge → Chrome.
+
+        Playwright reports a missing browser as a ``launch`` failure, so the
+        fallback chain is simply retried with ``channel`` set. On a Windows
+        machine without the Playwright Chromium download this lands on the
+        built-in Edge and automatic cookie capture keeps working.
+        """
+        failures: list[str] = []
+        for channel in CHANNEL_CANDIDATES:
+            kwargs: dict[str, Any] = {"headless": self.headless, "args": list(LAUNCH_ARGS)}
+            if channel:
+                kwargs["channel"] = channel
+            try:
+                browser = await pw.chromium.launch(**kwargs)
+            except Exception as exc:  # missing browser, blocked launch, …
+                failures.append(f"{channel or 'chromium'}: {_short(exc, 90)}")
+                continue
+            self.channel = channel or "chromium"
+            if channel:
+                log.info("muse login uses the installed %s browser", channel)
+            return browser
+        raise BrowserLoginUnavailable(
+            "找不到可用的瀏覽器（" + "；".join(failures) + "）。MuseHub.exe 不內建 Chromium，"
+            "自動登入需要這台電腦已安裝 Microsoft Edge 或 Google Chrome"
+            "（Windows 10／11 一定有 Edge）；也可以改用手動貼 Cookie。")
 
     def start_sweeper(self, interval: float = 30.0) -> None:
         if self._sweeper and not self._sweeper.done():
@@ -379,6 +419,7 @@ class BrowserLoginManager:
         await _safe_close(self._browser)
         self._browser = None
         pw, self._pw = self._pw, None
+        self.channel = ""
         if pw is not None:
             try:
                 await pw.stop()
