@@ -11,7 +11,9 @@ What goes in:
 * ``app/static`` (the whole PWA front-end) next to the code, so
   ``app/paths.py::static_dir()`` finds it under ``sys._MEIPASS``;
 * ``uvicorn`` loop/protocol implementations, ``curl_cffi``'s bundled libcurl,
-  ``cryptography``, ``protobuf``, ``noiseprotocol`` and ``qrcode``;
+  ``cryptography``, ``protobuf``, ``noiseprotocol`` and ``qrcode`` (whose import
+  graph pulls Pillow, so Pillow stays in — it is what makes the terminal QR code
+  work in the exe);
 * Playwright's Python package *including its node driver* — the driver is what
   launches the installed Microsoft Edge / Chrome (``channel="msedge"``).
   Chromium itself is deliberately **not** bundled: it is ~200 MB and Windows
@@ -98,7 +100,6 @@ a = Analysis(
         "numpy",
         "scipy",
         "pandas",
-        "PIL",
         "PyQt5",
         "PyQt6",
         "PySide2",

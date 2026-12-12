@@ -8,5 +8,7 @@ noiseprotocol>=0.3.1
 cryptography>=42
 protobuf>=5.27
 playwright>=1.48,<2
-# 終端機 QR Code（只用到矩陣，不需要 Pillow）。Windows 桌面版啟動時用來讓手機掃碼。
+# 終端機 QR Code（只用矩陣畫字元；qrcode 8.x 的 import 會連帶載入 Pillow，
+# 所以 Pillow 是必要相依）。Windows 桌面版啟動時用來讓手機掃碼。
 qrcode>=7.4
+pillow>=10
