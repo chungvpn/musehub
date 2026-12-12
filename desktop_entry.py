@@ -233,17 +233,21 @@ def enable_utf8_console() -> None:
 
 def startup_banner(*, version: str, local_url: str, lan_url: str, data_dir: Path,
                    generated: Mapping[str, str], env_path: Path,
-                   password_from_env: bool, show_qr: bool = True) -> str:
+                   password_from_env: bool, show_qr: bool = True,
+                   local_only: bool = False) -> str:
     """The block printed once the server is about to listen."""
     rule = "=" * 62
     thin = "-" * 62
     out: list[str] = [rule, f"  {APP_TITLE} {version}  已啟動（Windows 版）", thin,
-                      f"  本機開啟：  {local_url}",
-                      f"  手機開啟：  {lan_url}"]
-    if lan_url.split("//")[-1].split(":")[0] in ("127.0.0.1", "localhost"):
-        out.append("              （沒有偵測到區網 IP，請確認這台電腦已連上 Wi-Fi／網路線）")
+                      f"  本機開啟：  {local_url}"]
+    if local_only:
+        out.append("  手機開啟：  （未開放：目前只監聽本機，要用手機請用預設的 --host 0.0.0.0）")
     else:
-        out.append("              （手機連同一個 Wi-Fi，或直接掃下面的 QR Code）")
+        out.append(f"  手機開啟：  {lan_url}")
+        if lan_url.split("//")[-1].split(":")[0] in ("127.0.0.1", "localhost"):
+            out.append("              （沒有偵測到區網 IP，請確認這台電腦已連上 Wi-Fi／網路線）")
+        else:
+            out.append("              （手機連同一個 Wi-Fi，或直接掃下面的 QR Code）")
     out.append(f"  資料位置：  {data_dir}")
     if "HUB_PASSWORD" in generated:
         out.append(f"  登入密碼：  {generated['HUB_PASSWORD']}   ← 自動產生，已存到 .env")
@@ -252,7 +256,7 @@ def startup_banner(*, version: str, local_url: str, lan_url: str, data_dir: Path
     else:
         out.append("  登入密碼：  使用 .env 內的 HUB_PASSWORD")
 
-    lines = qr_lines(lan_url) if show_qr else []
+    lines = qr_lines(lan_url) if (show_qr and not local_only) else []
     if lines:
         out.append("")
         out.append("  用手機相機掃這個 QR Code：")
@@ -358,7 +362,8 @@ def main(argv: list[str] | None = None) -> int:
 
     host = (args.host or os.getenv("HUB_HOST") or DEFAULT_HOST).strip() or DEFAULT_HOST
     port = resolve_port(args.port)
-    lan_ip = detect_lan_ip() if host in ("0.0.0.0", "::", "") else host
+    local_only = host in ("127.0.0.1", "localhost", "::1")
+    lan_ip = host if local_only else detect_lan_ip()
     lan_host = lan_ip or "127.0.0.1"
     local_url = f"http://127.0.0.1:{port}"
     lan_url = f"http://{lan_host}:{port}"
@@ -377,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
 
     _print(startup_banner(version=VERSION, local_url=local_url, lan_url=lan_url,
                           data_dir=data_dir, generated=generated, env_path=env_path,
-                          password_from_env=password_from_env))
+                          password_from_env=password_from_env, local_only=local_only))
 
     open_browser = not (args.no_browser or _env_flag("HUB_NO_BROWSER"))
     if open_browser:

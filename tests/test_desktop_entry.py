@@ -193,6 +193,17 @@ def test_banner_hides_existing_password_and_warns_without_lan_ip(tmp_path):
     assert "K7QF" not in banner
 
 
+def test_banner_for_a_local_only_server_says_so_and_shows_no_qr(tmp_path):
+    banner = entry.startup_banner(
+        version="1.3.2", local_url="http://127.0.0.1:8080",
+        lan_url="http://127.0.0.1:8080", data_dir=tmp_path, generated={},
+        env_path=tmp_path / ".env", password_from_env=True, local_only=True)
+
+    assert "未開放" in banner
+    assert "--host 0.0.0.0" in banner
+    assert "█" not in banner and "▀" not in banner
+
+
 def test_resolve_port_precedence():
     assert entry.resolve_port(9090, {}) == 9090
     assert entry.resolve_port(0, {"HUB_PORT": "8081"}) == 8081
