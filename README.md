@@ -17,7 +17,7 @@ password-protected, cookies and API keys encrypted at rest in a single SQLite fi
   AI 產生的圖片／影片也會自動存回 MuseHub 顯示
 - 桌機雙欄配置、深／淺色自動切換
 - 後台管理 10 個 Muse 帳號名額 ＋任意數量 API 機器人，每個都有「測試連線」
-- 密碼登入保護，Cookie／API Key 加密儲存在伺服器
+- 登入密碼保護（**預設不設**，要保護時在「設定 → 🔑 登入密碼」設定）；Cookie／API Key 加密儲存在伺服器
 - SQLite 單一檔案，備份就是複製 `data/musehub.db`
 - Docker（amd64／arm64）或純 Python（systemd）兩種部署方式
 - Windows 單檔執行檔 `MuseHub.exe`（雙擊即用、獨立視窗＋系統匣、手機掃 QR Code 就能連）
@@ -26,13 +26,13 @@ password-protected, cookies and API keys encrypted at rest in a single SQLite fi
 
 ## Windows 桌面版（下載執行檔，雙擊就用）
 
-不想碰 Docker 或 Python 的話，用預先編譯好的單檔版本（**v1.4.0 起是獨立視窗版**）：
+不想碰 Docker 或 Python 的話，用預先編譯好的單檔版本（**v1.4.0 起是獨立視窗版，v1.4.1 起預設免密碼**）：
 
 1. 到 [Releases › windows-latest](https://github.com/chungvpn/musehub/releases/tag/windows-latest)
    下載 `MuseHub-win64.zip`，解壓縮到一個你寫得進去的資料夾（不要放 `C:\Program Files`）。
 2. 雙擊 `MuseHub.exe` → 直接開一個 **MuseHub 自己的視窗**（Edge WebView2，沒有網址列、
-   沒有黑色終端機）。第一次啟動會自動產生 `.env` 與一組隨機密碼，登入頁上方會直接顯示
-   （只在這一台電腦看得到；手機從區網打開時不會顯示）。
+   沒有黑色終端機）。第一次啟動會自動產生 `.env`（只有加密金鑰），**預設沒有登入密碼，
+   開啟就直接進主畫面**；要保護時按「設定 → 🔑 登入密碼」自己設定。
 3. **關視窗不會關程式**：按右上角 `X` 會縮到右下角系統匣，背景伺服器、Muse 連線都還在。
    要真的結束：系統匣圖示右鍵 →「結束 MuseHub」。
 4. **手機連線**：預設只聽 `127.0.0.1`（手機連不進來）。要用手機，在視窗右上角「⚙ 設定 →
@@ -51,7 +51,7 @@ password-protected, cookies and API keys encrypted at rest in a single SQLite fi
 | 只給本機用 | 預設就是；或 `MuseHub.exe --host 127.0.0.1` |
 | 換資料位置 | `MuseHub.exe --data-dir D:\MuseHubData`（或 `HUB_DATA_DIR`） |
 | 不開視窗、只跑伺服器 | `MuseHub.exe --no-browser`（或 `HUB_NO_BROWSER=1`，CI 的 smoke test 用這個模式） |
-| 重新產生密碼 | 刪掉 `.env` 再啟動（舊資料庫仍可用，登入密碼回到 `.env` 的設定） |
+| 忘記密碼 | 關掉 MuseHub，`sqlite3 data\musehub.db "DELETE FROM kv WHERE key LIKE 'auth.password%';"` 後重開，就會回到免密碼（先備份 `data\`）。刪掉整個 `data\` 也會回到免密碼，但機器人與對話都不見 |
 | 開機自動啟動 | Win+R → `shell:startup` → 放 exe 的捷徑 |
 
 視窗走 Windows 內建的 **Edge WebView2**（`pywebview`）；極少數沒有 WebView2 的電腦會自動
@@ -210,12 +210,23 @@ MuseHub 內建無頭瀏覽器登入，不用自己開 DevTools 抓 Cookie：
 Safari 開你的 MuseHub 網址（例如 `https://musehub.example.com`）→ 分享 → **加入主畫面**。
 之後從主畫面開啟就是全螢幕 App（有離線殼層，登入狀態會保留）。
 
-### 修改登入密碼
-右上「⚙ 設定」→ 最下方 **🔑 修改登入密碼**：輸入目前密碼、新密碼（至少 6 碼）、確認新密碼。
+### 登入密碼（設定／修改）
+右上「⚙ 設定」→ 標題列「新增機器人」旁邊的 **🔑 登入密碼**，會進到專門的密碼頁：
+
+- **目前沒有密碼**（全新的桌面版安裝）：頁面顯示「目前未設定登入密碼（開啟即直接進入）」，
+  只要填新密碼（至少 6 碼）與確認新密碼 →「設定登入密碼」。設定後這個瀏覽器會自動拿到
+  登入 cookie，不會被踢回登入頁；手機等其他裝置下一次連線就要輸入密碼。
+- **已經有密碼**：填目前密碼、新密碼、確認新密碼 →「修改登入密碼」。
+
 新密碼以 PBKDF2-SHA256（20 萬輪＋隨機 salt）雜湊後存進 `data/musehub.db` 的 `kv` 表
-（`auth.password_hash`），優先於 `.env` 的 `HUB_PASSWORD`；
+（`auth.password_hash`），優於 `.env` 的 `HUB_PASSWORD`；
 所以 `docker compose up -d --build` 重建容器也不會還原成舊密碼，也不必把新密碼明文寫進 `.env`。
-想改回由 `.env` 決定：`sqlite3 data/musehub.db "DELETE FROM kv WHERE key LIKE 'auth.password%';"` 後重啟。
+想改回由 `.env` 決定（或回到免密碼）：`sqlite3 data/musehub.db "DELETE FROM kv WHERE key LIKE 'auth.password%';"` 後重啟。
+
+桌面版 (v1.4.1) 預設免密碼：`.env` 裡沒有 `HUB_PASSWORD`、資料庫也沒有雜湊時，開啟就直接進入。
+若你開放「手機區網連線」而還沒設密碼，設定頁會提醒「同一個 Wi-Fi 的手機連進來可以直接使用」。
+從 v1.4.0 升級時，舊版自動產生在 `.env` 的那組 `HUB_PASSWORD`（帶 `HUB_PASSWORD_AUTO=1`
+標記）會在啟動時自動被註解停用，不會再要求你輸入沒選過的密碼。
 
 ---
 
@@ -223,7 +234,7 @@ Safari 開你的 MuseHub 網址（例如 `https://musehub.example.com`）→ 分
 
 | 變數 | 預設 | 說明 |
 |---|---|---|
-| `HUB_PASSWORD` | （必填） | 登入初始密碼；未設定會拒絕啟動。在設定頁改過密碼後，DB 內的雜湊優先 |
+| `HUB_PASSWORD` | 伺服器部署必填 | 桌面版預設不設（免密碼直接進入）。伺服器／Docker 部署未設定會拒絕啟動（要免密碼須明確設 `HUB_ALLOW_NO_PASSWORD=1`）。在設定頁設定或改過密碼後，DB 內的雜湊優先 |
 | `HUB_SECRET` | 由密碼衍生 | 加密 Cookie／API Key 與簽署登入 cookie。**建議固定設定**，換掉後已存金鑰需重貼 |
 | `HUB_USER_NAME` | `使用者` | 對話中顯示的你的名稱 |
 | `MUSEHUB_DB` | `/data/musehub.db` | SQLite 路徑 |
@@ -242,11 +253,10 @@ Safari 開你的 MuseHub 網址（例如 `https://musehub.example.com`）→ 分
 | `MUSE_MEDIA_IDLE` | `25` | 收到最後一個生成檔案後再等幾秒就收工 |
 | `MUSE_LOGIN_TTL` | `300` | Email 自動登入的驗證碼視窗可閒置幾秒（逾時自動關閉） |
 | `HUB_PUBLIC_URL` | — | 對外網址；`https://` 開頭會讓 cookie 加上 Secure |
-| `HUB_ALLOW_NO_PASSWORD` | `0` | 只供本機測試，不建議在公開主機使用 |
+| `HUB_ALLOW_NO_PASSWORD` | `0` | 允許在沒有 `HUB_PASSWORD` 的情況下啟動（桌面版入口會自動設 `1`）。公開主機請勿開啟 |
 | `HUB_PORT` | `8080` | 桌面版監聽的連接埠（也可用 `--port`；Docker 用 `HUB_PORT_HOST`） |
 | `HUB_NO_BROWSER` | `0` | 桌面版設 `1`＝不開視窗，只在終端機跑伺服器（CI smoke test 用這個模式） |
 | `HUB_LAN_ENABLED` | `0` | 桌面版是否開放區網（`0`＝只聽 `127.0.0.1`）；設定頁的「手機區網連線」開關會自己寫回這一行 |
-| `HUB_TRUST_PROXY` | `0` | 前面有反向代理時設 `1`：本機登入頁的「初次密碼提示」就不再顯示 |
 | `HUB_DATA_DIR` | `<exe 旁的 data>` | 桌面版資料夾（資料庫、上傳檔）；也可用 `--data-dir` |
 | `HUB_ENV_FILE` | `<exe 旁的 .env>` | 桌面版讀寫的設定檔位置 |
 | `HUB_COOKIE_SECURE` | 依請求 | `1` 強制 session cookie 加 `Secure`；留空＝HTTPS 請求才加，區網 `http://192.168.x.x` 才登得進去 |
@@ -281,6 +291,8 @@ Cookie → POST muse.ai/api/auth/check   → access_token
   在 `https` 下會加 `Secure`。
 - 所有 Cookie／API Key 以 `HUB_SECRET` 派生金鑰加密（Fernet）後才寫入 SQLite，
   API 只回傳「是否已設定」，不會回傳內容。
+- 沒有設定密碼時（桌面版預設）開啟即進入；一旦設定密碼，所有裝置都要登入，線上部署的
+  `HUB_PASSWORD` 也照舊強制驗證。
 - 登入有速率限制（10 分鐘內 8 次失敗即鎖）；修改密碼同樣計入。
 - 在介面修改的密碼只存 PBKDF2 雜湊（不存明文）；目前密碼驗證失敗回 `401`，
   新舊不一致或不足 6 碼回 `400`，且都需要登入 session 與 `X-MuseHub: 1` 標頭。
@@ -354,12 +366,12 @@ app/
   muse/browser_login.py  無頭 Chromium Email／密碼登入 → 自動抓 Cookie
   providers/         muse / openai 相容 / gemini / demo
   static/            單頁前端（HTML/CSS/JS）＋ PWA
-desktop_entry.py     桌面版入口：零設定 .env、獨立視窗＋系統匣、首次密碼提示
+desktop_entry.py     桌面版入口：零設定 .env（只產生 HUB_SECRET）、獨立視窗＋系統匣、舊版密碼停用
 app/desktop.py       區網開關（.env 記憶、重新綁定 127.0.0.1 ↔ 0.0.0.0）與本機 QR Code
 app/desktop_api.py   /api/desktop/lan 系列端點（只有桌面版註冊）
 packaging/           PyInstaller spec（console=False）、Windows 圖示、壓縮檔內的使用說明
 .github/workflows/   Windows 編譯＋實機 smoke test
-tests/               272 個自動化測試（含 2 個平台限定的測試）
+tests/               283 個自動化測試（含 2 個平台限定的測試）
 ```
 
 ---

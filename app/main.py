@@ -28,9 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 # Frozen (.exe) builds keep the front-end under sys._MEIPASS/app/static; both
 # layouts resolve through app/paths.py.
 STATIC_DIR = static_dir()
-VERSION = "1.4.0"
-
-_LOOPBACK_NAMES = ("127.0.0.1", "::1", "localhost")
+VERSION = "1.4.1"
 
 
 def _client_ip(request: Request) -> str:
@@ -46,23 +44,6 @@ def _wants_https(request: Request) -> bool:
     return proto.split(",")[0].strip().lower() == "https"
 
 
-def _is_loopback(request: Request) -> bool:
-    """Is this request coming from this very machine?
-
-    Deliberately ignores ``X-Forwarded-For``: the first-run password hint is
-    only shown to a browser on the desktop itself, and a header a LAN client
-    can forge must not be able to talk us into revealing the password. Set
-    ``HUB_TRUST_PROXY=1`` if a reverse proxy sits in front (then the hint is
-    simply not offered, which is the safe direction for an online deployment).
-    """
-    if (os.getenv("HUB_TRUST_PROXY") or "").strip().lower() in ("1", "true", "yes"):
-        return False
-    host = (request.client.host if request.client else "") or ""
-    if host.startswith("::ffff:"):
-        host = host[7:]
-    return host in _LOOPBACK_NAMES
-
-
 def _session_cookie_secure(settings: Settings, request: Request) -> bool:
     """Decide ``Secure`` per request so LAN ``http://`` logins are not dropped.
 
@@ -74,15 +55,16 @@ def _session_cookie_secure(settings: Settings, request: Request) -> bool:
     return bool(settings.cookie_secure_effective or _wants_https(request))
 
 
-def create_app(settings: Settings | None = None, *, desktop=None,
-               initial_password: str = "") -> FastAPI:
+def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
     """Build the ASGI app.
 
     ``desktop`` is the ``app.desktop.DesktopController`` of a double-clicked
     MuseHub.exe; when it is given, the LAN switch endpoints are registered and
-    ``/api/me`` tells the front-end to show 設定 → 手機區網連線. ``initial_password``
-    is the random password the desktop entry generated on first start, and is
-    only ever echoed back to a loopback browser.
+    ``/api/me`` tells the front-end to show 設定 → 手機區網連線.
+
+    Login is optional: while no password is configured (no ``HUB_PASSWORD`` and
+    no hash in the database) the app opens straight into the main screen, and
+    the gate only starts once the user sets one from 設定 → 🔑 登入密碼.
     """
     settings = settings or Settings.from_env()
     db = Database(settings.db_path)
@@ -119,6 +101,9 @@ def create_app(settings: Settings | None = None, *, desktop=None,
 
     # -- auth --------------------------------------------------------------
     def is_authed(request: Request) -> bool:
+        # 未設定密碼（全新的桌面版安裝）＝沒有東西好擋：開啟即進入主畫面。
+        if not security.is_password_enabled():
+            return True
         return security.verify_session(request.cookies.get(SESSION_COOKIE))
 
     def require_auth(request: Request) -> None:
@@ -215,33 +200,31 @@ def create_app(settings: Settings | None = None, *, desktop=None,
 
     @app.get("/api/login", include_in_schema=False)
     async def login_state(request: Request):
-        # With no console there is nowhere else to show the password the exe
-        # generated, so the login page of a loopback browser shows it — but
-        # only while it is still the untouched, auto-generated one. A phone on
-        # the LAN (or a changed password) never gets it.
-        hint = ""
-        if (initial_password and security.password_source != "database"
-                and _is_loopback(request)):
-            hint = initial_password
+        # No password configured (fresh desktop install) → the front-end goes
+        # straight to the main screen; the login page never shows.
         return {"authenticated": is_authed(request), "user_name": settings.user_name,
                 "version": VERSION, "desktop": desktop is not None,
-                "initial_password": hint}
+                "password_enabled": security.is_password_enabled()}
+
+    def _set_session(response: Response, request: Request) -> None:
+        response.set_cookie(
+            SESSION_COOKIE, security.issue_session(), max_age=security.session_seconds,
+            httponly=True, samesite="lax", secure=_session_cookie_secure(settings, request),
+            path="/")
 
     @app.post("/api/login")
     async def login(body: LoginIn, request: Request, response: Response):
         client = _client_ip(request)
-        if security.rate_limited(client):
-            raise HTTPException(status_code=429, detail="嘗試次數過多，請 10 分鐘後再試。")
-        if not security.check_password(body.password):
-            security.note_failure(client)
-            raise HTTPException(status_code=401, detail="密碼不正確。")
-        security.clear_failures(client)
-        token = security.issue_session()
-        response.set_cookie(
-            SESSION_COOKIE, token, max_age=security.session_seconds, httponly=True,
-            samesite="lax", secure=_session_cookie_secure(settings, request),
-            path="/")
-        return {"ok": True, "user_name": settings.user_name}
+        if security.is_password_enabled():
+            if security.rate_limited(client):
+                raise HTTPException(status_code=429, detail="嘗試次數過多，請 10 分鐘後再試。")
+            if not security.check_password(body.password):
+                security.note_failure(client)
+                raise HTTPException(status_code=401, detail="密碼不正確。")
+            security.clear_failures(client)
+        _set_session(response, request)
+        return {"ok": True, "user_name": settings.user_name,
+                "password_enabled": security.is_password_enabled()}
 
     @app.post("/api/logout")
     async def logout(response: Response):
@@ -256,6 +239,7 @@ def create_app(settings: Settings | None = None, *, desktop=None,
                 "desktop": desktop is not None,
                 "kinds": [{"value": k, "label": v[0]} for k, v in KINDS.items()],
                 "bot_kinds": list(BOT_KINDS),
+                "password_enabled": security.is_password_enabled(),
                 "password_source": security.password_source,
                 "password_changed_at": security.password_changed_at,
                 "min_password_length": MIN_PASSWORD_LENGTH,
@@ -263,12 +247,17 @@ def create_app(settings: Settings | None = None, *, desktop=None,
                 "attachment_kinds": ["image", "video", "audio", "file"]}
 
     @app.post("/api/change-password")
-    async def change_password(body: ChangePasswordIn, request: Request,
+    async def change_password(body: ChangePasswordIn, request: Request, response: Response,
                               _: None = Depends(require_auth)):
-        """以目前密碼驗證後，把新密碼的雜湊存進資料庫，立即生效。"""
+        """設定或修改登入密碼。
+
+        尚未設定密碼時（情況 A）只需新密碼與確認；已設定時（情況 B）要先用目前密碼
+        驗證。兩種情況都會在這台瀏覽器寫入有效的登入 cookie，設定完不會馬上被踢回登入頁。
+        """
         require_csrf(request)
         client = _client_ip(request)
-        if security.rate_limited(client):
+        enabled = security.is_password_enabled()
+        if enabled and security.rate_limited(client):
             raise HTTPException(status_code=429, detail="嘗試次數過多，請 10 分鐘後再試。")
         if not body.confirm_password:
             raise HTTPException(status_code=400, detail="請再次輸入新密碼。")
@@ -277,16 +266,24 @@ def create_app(settings: Settings | None = None, *, desktop=None,
         if len(body.new_password) < MIN_PASSWORD_LENGTH:
             raise HTTPException(status_code=400,
                                 detail=f"新密碼至少需要 {MIN_PASSWORD_LENGTH} 碼。")
-        if not body.current_password:
-            raise HTTPException(status_code=400, detail="請輸入目前密碼。")
-        if not security.check_password(body.current_password):
-            security.note_failure(client)
-            raise HTTPException(status_code=401, detail="目前密碼不正確。")
-        if body.new_password == body.current_password:
-            raise HTTPException(status_code=400, detail="新密碼與目前密碼相同，請換一組。")
-        security.clear_failures(client)
-        changed_at = security.change_password(body.current_password, body.new_password)
-        return {"ok": True, "password_source": security.password_source,
+        try:
+            if enabled:
+                if not body.current_password:
+                    raise HTTPException(status_code=400, detail="請輸入目前密碼。")
+                if not security.check_password(body.current_password):
+                    security.note_failure(client)
+                    raise HTTPException(status_code=401, detail="目前密碼不正確。")
+                if body.new_password == body.current_password:
+                    raise HTTPException(status_code=400, detail="新密碼與目前密碼相同，請換一組。")
+                security.clear_failures(client)
+                changed_at = security.change_password(body.current_password, body.new_password)
+            else:
+                changed_at = security.set_password(body.new_password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _set_session(response, request)
+        return {"ok": True, "password_enabled": True,
+                "password_source": security.password_source,
                 "password_changed_at": changed_at}
 
     # -- attachments -------------------------------------------------------

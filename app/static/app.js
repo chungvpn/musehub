@@ -102,29 +102,13 @@
   }
 
   /* ---------------- login ---------------- */
-  async function loadLoginHint() {
-    const box = $('#login-hint');
-    const value = $('#login-hint-value');
-    if (!box || !value) return;
-    try {
-      const res = await fetch('/api/login', { credentials: 'same-origin', cache: 'no-store' });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (data && data.initial_password) {
-        value.textContent = data.initial_password;
-        box.classList.remove('hidden');
-      } else {
-        value.textContent = '';
-        box.classList.add('hidden');
-      }
-    } catch (_) { /* offline or no hint: leave the login form as it is */ }
-  }
-
+  // 未設定登入密碼時伺服器直接放行，登入頁根本不會出現；有設密碼的部署
+  // （例如線上 hub.ooxxoo.net）才會走到這裡。
   function showLogin() {
     $('#app').classList.add('hidden');
     $('#settings-screen').classList.add('hidden');
+    $('#password-screen').classList.add('hidden');
     $('#login-screen').classList.remove('hidden');
-    loadLoginHint();
     setTimeout(() => $('#login-password').focus(), 50);
   }
 
@@ -165,7 +149,6 @@
     if (state.me && state.me.max_upload_bytes) state.maxUploadBytes = state.me.max_upload_bytes;
     state.desktop = !!(state.me && state.me.desktop);
     $('#login-screen').classList.add('hidden');
-    $('#login-hint').classList.add('hidden');
     $('#app').classList.remove('hidden');
     await refreshBots();
     await refreshRooms();
@@ -890,36 +873,86 @@
   }
 
   /* ---------------- settings ---------------- */
+  function passwordEnabled() {
+    return !!(state.me && state.me.password_enabled);
+  }
+
   function openSettings() {
     state.settingsOpen = true;
     $('#settings-screen').classList.remove('hidden');
+    $('#password-screen').classList.add('hidden');
     $('#version-text').textContent = 'MuseHub v' + (state.me ? state.me.version : '');
     renderBots();
-    const form = $('#password-form');
-    if (form) form.reset();
-    const err = $('#pw-error'); if (err) err.textContent = '';
-    const ok = $('#pw-success'); if (ok) ok.classList.add('hidden');
+    // 免密碼時登出沒有意義（再整理一次仍會直接進入）
+    const logout = $('#btn-logout');
+    if (logout) logout.classList.toggle('hidden', !passwordEnabled());
+    const note = $('#settings-password-note');
+    if (note) note.hidden = passwordEnabled();
     renderPasswordMeta();
     const lanSection = $('#lan-section');
     if (lanSection) lanSection.hidden = !state.desktop;
     if (state.desktop) loadLan();
   }
 
+  /* ---------------- 登入密碼（獨立子頁） ---------------- */
+  function openPasswordPage() {
+    $('#settings-screen').classList.add('hidden');
+    $('#password-screen').classList.remove('hidden');
+    const form = $('#password-form');
+    if (form) form.reset();
+    const err = $('#pw-error'); if (err) err.textContent = '';
+    const ok = $('#pw-success'); if (ok) ok.classList.add('hidden');
+    renderPasswordPage();
+  }
+
+  function closePasswordPage() {
+    $('#password-screen').classList.add('hidden');
+    openSettings();
+  }
+
+  function renderPasswordPage() {
+    const enabled = passwordEnabled();
+    const stateNode = $('#pw-state');
+    if (stateNode) {
+      stateNode.textContent = enabled
+        ? '目前已啟用登入密碼保護：開啟 MuseHub（或手機連進來）都要先輸入密碼。要換一組，請輸入目前密碼與新密碼。'
+        : '目前未設定登入密碼：開啟 MuseHub 會直接進入主畫面。填好新密碼即可啟用登入保護。';
+      stateNode.classList.toggle('warn', !enabled);
+    }
+    const currentField = $('#pw-current-field');
+    if (currentField) currentField.hidden = !enabled;
+    const current = $('#pw-current');
+    if (current) {
+      current.required = enabled;
+      current.value = '';
+    }
+    const newLabel = $('#pw-new-label');
+    if (newLabel) newLabel.textContent = enabled ? '新密碼（至少 6 碼）' : '登入密碼（至少 6 碼）';
+    const submit = $('#pw-submit');
+    if (submit) submit.textContent = enabled ? '修改登入密碼' : '設定登入密碼';
+    renderPasswordMeta();
+  }
+
   function renderPasswordMeta() {
     const meta = $('#pw-meta');
     if (!meta) return;
     const me = state.me || {};
+    if (!me.password_enabled) {
+      meta.textContent = '尚未設定';
+      return;
+    }
     if (me.password_changed_at) {
       const d = new Date(me.password_changed_at);
       const when = Number.isNaN(d.getTime()) ? me.password_changed_at : d.toLocaleString();
-      meta.textContent = `上次在介面修改：${when}`;
+      meta.textContent = `上次修改：${when}`;
     } else {
-      meta.textContent = '目前使用伺服器設定的初始密碼，尚未在介面修改過。';
+      meta.textContent = '目前使用伺服器環境變數設定的密碼。';
     }
   }
   function closeSettings() {
     state.settingsOpen = false;
     $('#settings-screen').classList.add('hidden');
+    $('#password-screen').classList.add('hidden');
   }
 
   /* ---------------- 手機區網連線（只有桌面版） ---------------- */
@@ -951,6 +984,8 @@
     ui.toggle.checked = enabled;
     ui.toggle.disabled = !!st.switching;
     ui.error.textContent = st.error || '';
+    const note = $('#lan-password-note');
+    if (note) note.classList.toggle('hidden', !(enabled && !passwordEnabled()));
     if (enabled && st.lan_url) {
       ui.body.classList.remove('hidden');
       ui.url.textContent = st.lan_url;
@@ -1606,6 +1641,7 @@
     if (!$('#lightbox').classList.contains('hidden')) { closeLightbox(); return; }
     closeModal();
     hideMention();
+    if (!$('#password-screen').classList.contains('hidden')) closePasswordPage();
   });
 
   /* ---------------- misc UI ---------------- */
@@ -1646,11 +1682,15 @@
     location.reload();
   });
 
+  $('#btn-password-page').addEventListener('click', openPasswordPage);
+  $('#btn-password-back').addEventListener('click', closePasswordPage);
+
   $('#password-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const btn = $('#pw-submit');
     const errNode = $('#pw-error');
     const okNode = $('#pw-success');
+    const wasEnabled = passwordEnabled();
     const current = $('#pw-current').value;
     const next = $('#pw-new').value;
     const confirm = $('#pw-confirm').value;
@@ -1658,7 +1698,7 @@
     okNode.classList.add('hidden');
     if (next !== confirm) { errNode.textContent = '兩次輸入的新密碼不一致。'; return; }
     if (next.length < 6) { errNode.textContent = '新密碼至少需要 6 碼。'; return; }
-    if (!current) { errNode.textContent = '請先輸入目前密碼。'; return; }
+    if (wasEnabled && !current) { errNode.textContent = '請先輸入目前密碼。'; return; }
     btn.disabled = true;
     const label = btn.textContent;
     btn.textContent = '儲存中…';
@@ -1669,12 +1709,14 @@
       });
       $('#password-form').reset();
       try { state.me = await api('/api/me', { silent: true }); } catch (_) {}
-      renderPasswordMeta();
-      okNode.textContent = '已更新登入密碼，下次登入請使用新密碼。';
+      renderPasswordPage();
+      okNode.textContent = wasEnabled
+        ? '已更新登入密碼，下次登入請使用新密碼。'
+        : '已設定登入密碼，之後開啟 MuseHub 或用手機連進來都要先輸入密碼。';
       okNode.classList.remove('hidden');
-      toast('登入密碼已更新');
+      toast(wasEnabled ? '登入密碼已更新' : '登入密碼已設定');
     } catch (err) {
-      errNode.textContent = err.message || '修改失敗，請稍後再試。';
+      errNode.textContent = err.message || '儲存失敗，請稍後再試。';
     } finally {
       btn.disabled = false;
       btn.textContent = label;

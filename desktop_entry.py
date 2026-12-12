@@ -5,15 +5,16 @@
 1. 把 `data/`（資料庫、上傳檔、`musehub.log`）與 `.env` 放在「執行檔旁邊」，
    不是程式碼目錄，也不是 %TEMP%，所以重開、換版本、整包複製到另一台電腦，
    資料都還在。
-2. 第一次啟動若沒有 `.env`（或裡面沒有密碼），自動產生一組 `HUB_SECRET`
-   與隨機密碼寫進 `.env`；沒有終端機視窗時，這組密碼會顯示在「本機」登入頁
-   （區網進來的手機看不到）。
+2. 第一次啟動若沒有 `.env`，只自動產生一組持久的 `HUB_SECRET` 寫進 `.env`。
+   **預設沒有登入密碼**：開啟就直接進入主畫面，要保護時在「設定 → 🔑 登入密碼」
+   自己設定（存在資料庫，不寫在 `.env`）。v1.4.0 自動產生的那組密碼會在啟動時
+   自動停用（見 `disable_auto_password`）。
 3. 桌面版預設只監聽 `127.0.0.1:8080`。要讓同一個 Wi-Fi 的手機連，
    在網頁「設定 → 手機區網連線」打開開關（會寫回 `.env` 的 `HUB_LAN_ENABLED`）。
 4. 前景是 `pywebview`（Windows 內建 Edge WebView2）的獨立視窗，沒有網址列；
    按視窗右上角 X 會縮到系統匣，背景伺服器、Muse 連線與手機連線都不會斷。
 5. `HUB_NO_BROWSER=1`（或 `--no-browser`）＝無頭模式：不開任何視窗，
-   把啟動資訊（含「已啟動」、網址與登入密碼）印到 stdout 後直接跑伺服器，
+   把啟動資訊（含「已啟動」、網址與登入密碼狀態）印到 stdout 後直接跑伺服器，
    供 GitHub Actions 的 smoke test 與自動化使用。
 """
 
@@ -53,14 +54,18 @@ os.environ.setdefault("MUSEHUB_NO_AUTOAPP", "1")
 
 APP_TITLE = "MuseHub"
 PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I
-PASSWORD_AUTO_KEY = "HUB_PASSWORD_AUTO"
+AUTO_PASSWORD_KEY = "HUB_PASSWORD_AUTO"
 
 _ENV_HEADER = """\
 # MuseHub 設定檔（MuseHub.exe 第一次啟動時自動建立）
 # 這個檔案和執行檔放在一起；整個資料夾（MuseHub.exe + data/ + .env）就是你的備份。
 # 改完存檔後重新啟動 MuseHub.exe 即生效。
 
-# 登入密碼。可在網頁右上角「設定 → 修改密碼」改掉，改過後以資料庫內的為準。
+# 登入密碼：預設「不設定」，開啟 MuseHub 就直接進入主畫面。
+# 要保護這個服務（例如開放區網給手機連）時，在視窗「設定 → 🔑 登入密碼」設定即可，
+# 密碼會以雜湊存進 data/musehub.db，不必寫在這裡。
+# 想改用固定密碼，也可以取消下面這行的註解再填：
+# HUB_PASSWORD=
 """
 
 _LOG_PATH: Path | None = None
@@ -71,11 +76,17 @@ _LOG_LOCK = threading.Lock()
 # 密碼 / 隨機金鑰
 # --------------------------------------------------------------------------- #
 
-def generate_password(groups: int = 4, size: int = 4) -> str:
-    """A readable password: ``K7QF-3M9P-XR2D-8TZW`` (no 0/O/1/I to mistype)."""
-    chunks = ["".join(secrets.choice(PASSWORD_ALPHABET) for _ in range(size))
-              for _ in range(groups)]
-    return "-".join(chunks)
+def looks_auto_generated(password: str) -> bool:
+    """Is this one of the passwords v1.4.0 used to write into ``.env``?
+
+    The format is ``K7QF-3M9P-XR2D-8TZW``: four groups of four from a
+    mistype-friendly alphabet. A password the user typed never looks like this
+    by accident, so it is safe to retire only those.
+    """
+    groups = (password or "").split("-")
+    return len(groups) == 4 and all(
+        len(group) == 4 and all(ch in PASSWORD_ALPHABET for ch in group)
+        for group in groups)
 
 
 # --------------------------------------------------------------------------- #
@@ -142,23 +153,38 @@ def bootstrap_env(env_path: Path,
                   write: bool = True) -> dict[str, str]:
     """Make the app runnable with zero setup; returns the values it generated.
 
+    Only ``HUB_SECRET`` is generated. There is no login password by default:
+    the app opens straight into the main screen until the user sets one from
+    the settings page. A leftover auto-generated ``HUB_PASSWORD`` from v1.4.0
+    is retired here (commented out of ``.env``) so an upgrade does not keep
+    asking for a password nobody chose.
+
     Precedence: real environment variables > ``.env`` > freshly generated.
     Existing ``.env`` values are copied into ``environ`` with ``setdefault`` so
     a value the user exported for this run still wins.
     """
     environ = os.environ if environ is None else environ
     existing = load_env_file(env_path)
+    from_shell = {key for key in ("HUB_PASSWORD", "HUB_SECRET")
+                  if (environ.get(key) or "").strip()}
     for key, value in existing.items():
         environ.setdefault(key, value)
+
+    if (write and "HUB_PASSWORD" not in from_shell
+            and truthy(existing.get(AUTO_PASSWORD_KEY))):
+        candidate = (environ.get("HUB_PASSWORD") or "").strip()
+        # Only when the secret is already persisted: without it the encryption
+        # key is derived from the password, and changing that would make the
+        # stored Muse cookies unreadable.
+        if (looks_auto_generated(candidate)
+                and (environ.get("HUB_SECRET") or "").strip()
+                and disable_auto_password(env_path)):
+            environ.pop("HUB_PASSWORD", None)
+            environ.pop(AUTO_PASSWORD_KEY, None)
 
     generated: dict[str, str] = {}
     if not (environ.get("HUB_SECRET") or "").strip():
         generated["HUB_SECRET"] = secrets.token_hex(32)
-    if not (environ.get("HUB_PASSWORD") or "").strip():
-        generated["HUB_PASSWORD"] = generate_password()
-        # Marks this password as "the one the exe generated", which is what
-        # allows the login page on the desktop itself to show it.
-        generated[PASSWORD_AUTO_KEY] = "1"
     for key, value in generated.items():
         environ[key] = value
 
@@ -167,23 +193,74 @@ def bootstrap_env(env_path: Path,
             write_env_file(env_path, {**existing, **generated})
         except OSError:
             # Read-only folder (e.g. Program Files): still starts, just not
-            # remembered. The banner tells the user the password.
+            # remembered.
             generated.setdefault("_write_failed", "1")
     return generated
 
 
-def initial_password_hint(env_path: Path,
-                          environ: Mapping[str, str] | None = None) -> str:
-    """The auto-generated password while it is still the one in use, else ``""``.
+def disable_auto_password(env_path: Path) -> bool:
+    """Comment out the password v1.4.0 generated instead of asking the user.
 
-    Only ``.env`` values that ``bootstrap_env`` generated are candidates: a
-    password the user typed there by hand is never echoed on the login page.
+    Returns ``True`` when the file was rewritten. Comments, ordering and every
+    other value stay exactly as the user wrote them; the ``HUB_PASSWORD_AUTO``
+    marker line is dropped because it no longer means anything.
     """
-    environ = os.environ if environ is None else environ
-    values = load_env_file(env_path)
-    if not truthy(values.get(PASSWORD_AUTO_KEY)):
+    try:
+        text = env_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return False
+    out: list[str] = []
+    changed = False
+    for raw in text.splitlines():
+        key = _env_line_key(raw)
+        if key == AUTO_PASSWORD_KEY:
+            changed = True
+            continue
+        if key == "HUB_PASSWORD":
+            out.append("# HUB_PASSWORD=（v1.4.1 起預設免密碼；這組舊版自動產生的密碼已停用）")
+            changed = True
+            continue
+        out.append(raw)
+    if not changed:
+        return False
+    try:
+        env_path.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
+def _env_line_key(line: str) -> str:
+    """The ``KEY`` of a ``KEY=VALUE`` line, or ``""`` for comments and blanks."""
+    stripped = (line or "").strip()
+    if not stripped or stripped.startswith("#") or "=" not in stripped:
         return ""
-    return (environ.get("HUB_PASSWORD") or values.get("HUB_PASSWORD") or "").strip()
+    key = stripped.split("=", 1)[0].strip()
+    if key.lower().startswith("export "):
+        key = key[7:].strip()
+    return key
+
+
+def password_configured(settings) -> bool:
+    """Does this install already require a login password?
+
+    ``HUB_PASSWORD`` in the environment/``.env`` counts, and so does a hash the
+    user set from the settings page (it lives in the database). Used for the
+    startup banner, which is printed before the app's own state is reachable.
+    """
+    if (getattr(settings, "password", "") or "").strip():
+        return True
+    try:
+        from app.db import Database
+        from app.security import PASSWORD_HASH_KEY
+
+        db = Database(settings.db_path)
+        try:
+            return bool(db.get_kv(PASSWORD_HASH_KEY))
+        finally:
+            db.close()
+    except Exception:
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -444,9 +521,8 @@ def enable_utf8_console() -> None:
 # --------------------------------------------------------------------------- #
 
 def startup_banner(*, version: str, local_url: str, lan_url: str, data_dir: Path,
-                   generated: Mapping[str, str], env_path: Path,
-                   password_from_env: bool, show_qr: bool = True,
-                   local_only: bool = False, show_password: bool = True) -> str:
+                   password_enabled: bool, show_qr: bool = True,
+                   local_only: bool = False) -> str:
     """The block printed once the server is about to listen."""
     rule = "=" * 62
     thin = "-" * 62
@@ -463,15 +539,10 @@ def startup_banner(*, version: str, local_url: str, lan_url: str, data_dir: Path
             out.append("              （手機連同一個 Wi-Fi，或直接掃下面的 QR Code）")
     out.append(f"  資料位置：  {data_dir}")
 
-    if "HUB_PASSWORD" in generated:
-        if show_password:
-            out.append(f"  登入密碼：  {generated['HUB_PASSWORD']}   ← 自動產生，已存到 .env")
-        else:
-            out.append("  登入密碼：  自動產生，已存到 .env（本機開啟的登入頁會顯示）")
-    elif password_from_env:
-        out.append("  登入密碼：  .env 內的 HUB_PASSWORD（如需重設請刪掉 .env 再啟動）")
+    if password_enabled:
+        out.append("  登入密碼：  已設定（要修改：視窗「設定 → 🔑 登入密碼」）")
     else:
-        out.append("  登入密碼：  使用 .env 內的 HUB_PASSWORD")
+        out.append("  登入密碼：  未設定（免密碼直接進入，可在「設定 → 🔑 登入密碼」設定）")
 
     lines = qr_lines(lan_url) if (show_qr and not local_only) else []
     if lines:
@@ -812,9 +883,12 @@ def _run_browser_window(controller: DesktopController, *, url: str,
 # --------------------------------------------------------------------------- #
 
 def _serve_headless(*, version: str, host: str, port: int, data_dir: Path,
-                    env_path: Path, generated: Mapping[str, str],
-                    password_from_env: bool) -> int:
-    """No window at all: banner on stdout, uvicorn on the main thread."""
+                    env_path: Path) -> int:
+    """No window at all: banner on stdout, uvicorn on the main thread.
+
+    ``env_path`` is part of the runner signature; the password state is read
+    from the app itself once it has been built.
+    """
     from app.config import Settings
     from app.main import create_app
 
@@ -829,15 +903,14 @@ def _serve_headless(*, version: str, host: str, port: int, data_dir: Path,
 
     try:
         settings = Settings.from_env()
-        app = create_app(settings,
-                         initial_password=initial_password_hint(env_path))
+        app = create_app(settings)
     except RuntimeError as exc:
         _report_and_hold(str(exc))
         return 1
 
     _print(startup_banner(version=version, local_url=local_url, lan_url=lan_url,
-                          data_dir=data_dir, generated=generated, env_path=env_path,
-                          password_from_env=password_from_env,
+                          data_dir=data_dir,
+                          password_enabled=app.state.security.is_password_enabled(),
                           local_only=local_only))
 
     try:
@@ -857,8 +930,7 @@ def _serve_headless(*, version: str, host: str, port: int, data_dir: Path,
 
 
 def _serve_desktop(*, version: str, host: str, port: int, data_dir: Path,
-                   env_path: Path, generated: Mapping[str, str],
-                   password_from_env: bool) -> int:
+                   env_path: Path) -> int:
     """The double-clicked experience: independent window + tray."""
     from app.config import Settings
     from app.main import create_app
@@ -868,12 +940,17 @@ def _serve_desktop(*, version: str, host: str, port: int, data_dir: Path,
                          f"請改用：MuseHub.exe --port {port + 1}")
         return 1
 
+    try:
+        settings = Settings.from_env()
+    except RuntimeError as exc:
+        _report_and_hold(str(exc))
+        return 1
+
     holder: list[DesktopController] = []
 
     def app_factory():
         controller = holder[0] if holder else None
-        return create_app(Settings.from_env(), desktop=controller,
-                          initial_password=initial_password_hint(env_path))
+        return create_app(settings, desktop=controller)
 
     controller = DesktopController(app_factory, host=host, port=port,
                                    env_path=env_path)
@@ -887,10 +964,9 @@ def _serve_desktop(*, version: str, host: str, port: int, data_dir: Path,
     status = controller.status()
     _print(startup_banner(version=version, local_url=status["local_url"],
                           lan_url=status["lan_url"] or status["local_url"],
-                          data_dir=data_dir, generated=generated, env_path=env_path,
-                          password_from_env=password_from_env,
-                          local_only=not status["lan_enabled"],
-                          show_password=False))
+                          data_dir=data_dir,
+                          password_enabled=password_configured(settings),
+                          local_only=not status["lan_enabled"]))
     try:
         code = _run_window(controller, url=status["local_url"], data_dir=data_dir)
     finally:
@@ -927,8 +1003,9 @@ def main(argv: list[str] | None = None) -> int:
     setup_log_file(data_dir)
 
     env_path = paths.env_file()
-    generated = bootstrap_env(env_path)
-    password_from_env = "HUB_PASSWORD" not in generated
+    bootstrap_env(env_path)
+    # 桌面版一律允許「沒有密碼」啟動：全新安裝就是免密碼，設定密碼後以資料庫為準。
+    os.environ["HUB_ALLOW_NO_PASSWORD"] = "1"
 
     host = resolve_host(args.host)
     port = resolve_port(args.port)
@@ -937,8 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
     runner = _serve_headless if headless else _serve_desktop
     try:
         return runner(version=VERSION, host=host, port=port, data_dir=data_dir,
-                      env_path=env_path, generated=generated,
-                      password_from_env=password_from_env)
+                      env_path=env_path)
     except KeyboardInterrupt:
         return 0
 

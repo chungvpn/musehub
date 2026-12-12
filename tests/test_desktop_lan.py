@@ -19,7 +19,7 @@ from app.desktop import (
     qr_svg,
     update_env_file,
 )
-from app.main import _is_loopback, create_app
+from app.main import create_app
 
 PASSWORD = "test-pin-1234"
 
@@ -260,80 +260,6 @@ def test_qr_png_is_a_png():
 
 def test_qr_svg_and_png_differ_for_different_urls():
     assert qr_svg("http://10.0.0.2:8080") != qr_svg("http://10.0.0.9:8080")
-
-
-# --------------------------------------------------------------------------- #
-# 只有本機 loopback 才看得到初始密碼
-# --------------------------------------------------------------------------- #
-
-class _Req:
-    def __init__(self, host, headers=None):
-        self.client = type("C", (), {"host": host})()
-        self.headers = headers or {}
-
-
-def test_is_loopback_accepts_local_addresses_only():
-    assert _is_loopback(_Req("127.0.0.1")) is True
-    assert _is_loopback(_Req("::1")) is True
-    assert _is_loopback(_Req("::ffff:127.0.0.1")) is True
-    assert _is_loopback(_Req("192.168.1.23")) is False
-    assert _is_loopback(_Req("testclient")) is False
-
-
-def test_is_loopback_ignores_a_forged_forwarded_header():
-    forged = _Req("192.168.1.23", {"x-forwarded-for": "127.0.0.1"})
-    assert _is_loopback(forged) is False
-
-
-def test_is_loopback_refuses_to_guess_behind_a_trusted_proxy(monkeypatch):
-    monkeypatch.setenv("HUB_TRUST_PROXY", "1")
-    assert _is_loopback(_Req("127.0.0.1")) is False
-
-
-def test_initial_password_is_shown_only_on_the_desktop_login_page(tmp_path):
-    settings = Settings(db_path=str(tmp_path / "hub.db"), password=PASSWORD,
-                        secret="unit-secret", user_name="使用者")
-
-    local = create_app(settings, initial_password="K7QF-3M9P-XR2D-8TZW")
-    with TestClient(local, client=("127.0.0.1", 50001)) as client:
-        assert client.get("/api/login").json()["initial_password"] == "K7QF-3M9P-XR2D-8TZW"
-
-    LAN = create_app(Settings(db_path=str(tmp_path / "hub2.db"), password=PASSWORD,
-                              secret="unit-secret"))
-    with TestClient(LAN, client=("192.168.1.23", 50002)) as client:
-        assert client.get("/api/login").json()["initial_password"] == ""
-
-
-def test_initial_password_disappears_after_the_user_changes_it(tmp_path):
-    settings = Settings(db_path=str(tmp_path / "hub.db"), password=PASSWORD,
-                        secret="unit-secret")
-    app = create_app(settings, initial_password="K7QF-3M9P-XR2D-8TZW")
-    with TestClient(app, client=("127.0.0.1", 50003)) as client:
-        assert client.get("/api/login").json()["initial_password"]
-        client.post("/api/login", json={"password": PASSWORD})
-        client.headers.update({"X-MuseHub": "1"})
-        r = client.post("/api/change-password", json={
-            "current_password": PASSWORD, "new_password": "new-pin-9876",
-            "confirm_password": "new-pin-9876"})
-        assert r.status_code == 200, r.text
-        assert client.get("/api/login").json()["initial_password"] == ""
-
-
-def test_a_plain_online_deployment_never_offers_the_hint(tmp_path):
-    settings = Settings(db_path=str(tmp_path / "hub.db"), password=PASSWORD,
-                        secret="unit-secret")
-    with TestClient(create_app(settings), client=("127.0.0.1", 50004)) as client:
-        assert client.get("/api/login").json()["initial_password"] == ""
-
-
-def test_initial_password_hint_requires_the_auto_generated_marker(tmp_path):
-    env = tmp_path / ".env"
-    env.write_text("HUB_PASSWORD=typed-by-hand\n", encoding="utf-8")
-    assert entry.initial_password_hint(env, {}) == ""
-
-    env.write_text("HUB_PASSWORD=K7QF-3M9P-XR2D-8TZW\nHUB_PASSWORD_AUTO=1\n",
-                   encoding="utf-8")
-    assert entry.initial_password_hint(env, {}) == "K7QF-3M9P-XR2D-8TZW"
 
 
 # --------------------------------------------------------------------------- #

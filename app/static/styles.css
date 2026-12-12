@@ -405,7 +405,20 @@ textarea.secret { min-height: 96px; font-family: ui-monospace, SFMono-Regular, M
   border-radius: 999px; box-shadow: var(--shadow); z-index: 80; font-size: 13px; max-width: 90vw;
 }
 
-/* ---------- change password ---------- */
+/* ---------- 登入密碼（設定 → 🔑 登入密碼） ---------- */
+.sheet-head .btn.small { white-space: nowrap; }
+@media (max-width: 430px) {
+  .sheet-head { gap: 6px; padding-left: 8px; padding-right: 8px; }
+  .sheet-head h2 { font-size: 15px; }
+  .sheet-head .btn.small { padding: 6px 8px; font-size: 12px; }
+}
+.hint.warn {
+  color: var(--text); border-color: rgba(255, 197, 61, .45);
+  background: rgba(255, 197, 61, .08);
+}
+.hint code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+}
 .settings-section {
   margin: 22px 0 4px; padding: 14px 16px 16px; border: 1px solid var(--line);
   border-radius: 14px; background: var(--panel-2);
@@ -413,22 +426,10 @@ textarea.secret { min-height: 96px; font-family: ui-monospace, SFMono-Regular, M
 .settings-section h3 { margin: 0 0 10px; font-size: 15px; }
 .settings-section .hint { margin: 0 0 12px; }
 .password-form { gap: 10px; }
+.pw-card { margin-top: 14px; }
 .pw-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .pw-actions .btn { min-width: 150px; }
 .success-text { color: var(--ok); font-size: 13px; margin: 8px 0 0; min-height: 1.2em; }
-
-/* ---------- 初次啟動密碼提示（只有本機登入頁） ---------- */
-.login-hint {
-  margin-top: 6px; padding: 10px 12px; border: 1px dashed var(--accent);
-  border-radius: 12px; background: var(--accent-soft); font-size: 12.5px;
-  color: var(--text); display: flex; flex-direction: column; gap: 4px; text-align: left;
-}
-.login-hint code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 14px; letter-spacing: .5px; word-break: break-all;
-}
-.login-hint strong { font-size: 12.5px; }
-.login-hint span { color: var(--text-dim); }
 
 /* ---------- 手機區網連線 ---------- */
 .switch-row {

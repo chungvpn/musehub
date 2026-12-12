@@ -30,30 +30,81 @@ no_equals_here
     }
 
 
-def test_bootstrap_env_creates_secret_and_password_and_writes_them(tmp_path):
+def test_bootstrap_env_creates_only_the_secret_and_writes_it(tmp_path):
     env_path = tmp_path / ".env"
     environ: dict[str, str] = {}
 
     generated = entry.bootstrap_env(env_path, environ, write=True)
 
-    assert set(generated) == {"HUB_SECRET", "HUB_PASSWORD", "HUB_PASSWORD_AUTO"}
+    # 預設沒有登入密碼：只產生持久化的加密金鑰
+    assert set(generated) == {"HUB_SECRET"}
     assert len(generated["HUB_SECRET"]) == 64
-    assert len(generated["HUB_PASSWORD"]) >= 16
-    assert environ["HUB_PASSWORD"] == generated["HUB_PASSWORD"]
+    assert environ["HUB_SECRET"] == generated["HUB_SECRET"]
+    assert "HUB_PASSWORD" not in environ
     written = entry.load_env_file(env_path)
-    assert written["HUB_PASSWORD"] == generated["HUB_PASSWORD"]
     assert written["HUB_SECRET"] == generated["HUB_SECRET"]
-    # 標記「這是程式自己產生的密碼」，登入頁才能在這一台電腦上提示它
-    assert written["HUB_PASSWORD_AUTO"] == "1"
-    assert entry.initial_password_hint(env_path) == generated["HUB_PASSWORD"]
+    assert "HUB_PASSWORD" not in written
+    text = env_path.read_text(encoding="utf-8")
+    assert "# HUB_PASSWORD=" in text, "範例留成註解，才知道可以在 .env 自己填"
 
 
-def test_bootstrap_env_does_not_mark_a_password_the_user_typed(tmp_path):
+def test_bootstrap_env_keeps_a_password_the_user_typed(tmp_path):
     env_path = tmp_path / ".env"
     env_path.write_text("HUB_PASSWORD=my-own-password\nHUB_SECRET=s\n", encoding="utf-8")
 
     assert entry.bootstrap_env(env_path, {}) == {}
-    assert entry.initial_password_hint(env_path) == ""
+    assert entry.load_env_file(env_path)["HUB_PASSWORD"] == "my-own-password"
+
+
+def test_a_v140_auto_password_is_retired_on_upgrade(tmp_path):
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "# 我自己寫的註解\nHUB_SECRET=abc123\n"
+        "HUB_PASSWORD=K7QF-3M9P-XR2D-8TZW\nHUB_PASSWORD_AUTO=1\n",
+        encoding="utf-8")
+    environ: dict[str, str] = {}
+
+    generated = entry.bootstrap_env(env_path, environ)
+
+    assert generated == {}
+    assert "HUB_PASSWORD" not in environ, "舊版自動產生的密碼不該再拿來登入"
+    text = env_path.read_text(encoding="utf-8")
+    assert "# HUB_PASSWORD=" in text
+    assert "\nHUB_PASSWORD=K7QF" not in text
+    assert "HUB_PASSWORD_AUTO" not in text
+    assert "HUB_SECRET=abc123" in text and "# 我自己寫的註解" in text
+
+
+def test_the_auto_password_stays_when_the_secret_was_never_saved(tmp_path):
+    """No HUB_SECRET means the encryption key is derived from the password."""
+    env_path = tmp_path / ".env"
+    env_path.write_text("HUB_PASSWORD=K7QF-3M9P-XR2D-8TZW\nHUB_PASSWORD_AUTO=1\n",
+                        encoding="utf-8")
+    environ: dict[str, str] = {}
+
+    entry.bootstrap_env(env_path, environ)
+
+    assert environ["HUB_PASSWORD"] == "K7QF-3M9P-XR2D-8TZW"
+    assert environ["HUB_SECRET"]
+
+
+def test_a_password_from_the_shell_is_never_retired(tmp_path):
+    env_path = tmp_path / ".env"
+    env_path.write_text("HUB_SECRET=s\nHUB_PASSWORD=K7QF-3M9P-XR2D-8TZW\nHUB_PASSWORD_AUTO=1\n",
+                        encoding="utf-8")
+    environ = {"HUB_PASSWORD": "K7QF-3M9P-XR2D-8TZW"}
+
+    entry.bootstrap_env(env_path, environ)
+
+    assert environ["HUB_PASSWORD"] == "K7QF-3M9P-XR2D-8TZW"
+
+
+def test_looks_auto_generated_matches_only_the_old_pattern():
+    assert entry.looks_auto_generated("K7QF-3M9P-XR2D-8TZW")
+    assert not entry.looks_auto_generated("my-own-password")
+    assert not entry.looks_auto_generated("K7QF-3M9P-XR2D")
+    assert not entry.looks_auto_generated("K7QF-3M9P-XR2D-8TZ0")  # 0 not in alphabet
+    assert not entry.looks_auto_generated("")
 
 
 def test_bootstrap_env_is_stable_on_second_start(tmp_path):
@@ -62,7 +113,8 @@ def test_bootstrap_env_is_stable_on_second_start(tmp_path):
     second = entry.bootstrap_env(env_path, {})
 
     assert second == {}
-    assert entry.load_env_file(env_path)["HUB_PASSWORD"] == first["HUB_PASSWORD"]
+    assert entry.load_env_file(env_path)["HUB_SECRET"] == first["HUB_SECRET"]
+    assert "HUB_PASSWORD" not in entry.load_env_file(env_path)
 
 
 def test_bootstrap_env_prefers_real_environment_over_file(tmp_path):
@@ -86,7 +138,7 @@ def test_bootstrap_env_keeps_user_comments_when_appending(tmp_path):
     text = env_path.read_text(encoding="utf-8")
     assert "# 我自己寫的註解" in text
     assert "HUB_USER_NAME=小明" in text
-    assert "HUB_PASSWORD=" in text and "HUB_SECRET=" in text
+    assert "HUB_SECRET=" in text
 
 
 def test_bootstrap_env_survives_read_only_environment_write(tmp_path, monkeypatch):
@@ -98,15 +150,8 @@ def test_bootstrap_env_survives_read_only_environment_write(tmp_path, monkeypatc
     monkeypatch.setattr(entry, "write_env_file", boom)
     generated = entry.bootstrap_env(env_path, {})
 
-    assert "HUB_PASSWORD" in generated
+    assert "HUB_SECRET" in generated
     assert generated.get("_write_failed") == "1"
-
-
-def test_generate_password_is_typing_friendly():
-    password = entry.generate_password()
-    assert len(password) == 19 and password.count("-") == 3
-    assert not set(password.replace("-", "")) & set("01OI")
-    assert entry.generate_password() != entry.generate_password()
 
 
 # --------------------------------------------------------------------------- #
@@ -184,53 +229,52 @@ def test_qr_lines_returns_nothing_without_the_optional_package(monkeypatch):
 # banner / port
 # --------------------------------------------------------------------------- #
 
-def test_banner_shows_both_urls_password_firewall_and_qr(tmp_path):
+def test_banner_shows_both_urls_password_state_firewall_and_qr(tmp_path):
     banner = entry.startup_banner(
-        version="1.4.0", local_url="http://127.0.0.1:8080",
+        version="1.4.1", local_url="http://127.0.0.1:8080",
         lan_url="http://192.168.1.23:8080", data_dir=tmp_path,
-        generated={"HUB_PASSWORD": "K7QF-3M9P-XR2D-8TZW"},
-        env_path=tmp_path / ".env", password_from_env=False)
+        password_enabled=False)
 
     assert "http://127.0.0.1:8080" in banner
     assert "http://192.168.1.23:8080" in banner
-    assert "K7QF-3M9P-XR2D-8TZW" in banner
+    assert "登入密碼" in banner
+    assert "未設定" in banner and "免密碼" in banner
     assert "同一個 Wi-Fi" in banner
     assert "防火牆" in banner and "私人網路" in banner
     assert "█" in banner or "▀" in banner or "▄" in banner
 
 
-def test_banner_hides_existing_password_and_warns_without_lan_ip(tmp_path):
+def test_banner_says_when_a_password_is_set(tmp_path):
     banner = entry.startup_banner(
-        version="1.4.0", local_url="http://127.0.0.1:8080",
-        lan_url="http://127.0.0.1:8080", data_dir=tmp_path, generated={},
-        env_path=tmp_path / ".env", password_from_env=True)
+        version="1.4.1", local_url="http://127.0.0.1:8080",
+        lan_url="http://127.0.0.1:8080", data_dir=tmp_path,
+        password_enabled=True)
 
     assert "沒有偵測到區網 IP" in banner
-    assert "HUB_PASSWORD" in banner
-    assert "K7QF" not in banner
+    assert "登入密碼" in banner and "已設定" in banner
+    assert "未設定" not in banner
 
 
 def test_banner_for_a_local_only_server_says_so_and_shows_no_qr(tmp_path):
     banner = entry.startup_banner(
-        version="1.4.0", local_url="http://127.0.0.1:8080",
-        lan_url="http://127.0.0.1:8080", data_dir=tmp_path, generated={},
-        env_path=tmp_path / ".env", password_from_env=True, local_only=True)
+        version="1.4.1", local_url="http://127.0.0.1:8080",
+        lan_url="http://127.0.0.1:8080", data_dir=tmp_path,
+        password_enabled=True, local_only=True)
 
     assert "未開放" in banner
     assert "手機區網連線" in banner
     assert "█" not in banner and "▀" not in banner
 
 
-def test_banner_keeps_the_password_out_of_the_log_when_there_is_no_console(tmp_path):
+def test_banner_never_prints_a_password(tmp_path):
     banner = entry.startup_banner(
-        version="1.4.0", local_url="http://127.0.0.1:8080",
+        version="1.4.1", local_url="http://127.0.0.1:8080",
         lan_url="http://127.0.0.1:8080", data_dir=tmp_path,
-        generated={"HUB_PASSWORD": "K7QF-3M9P-XR2D-8TZW"},
-        env_path=tmp_path / ".env", password_from_env=False,
-        local_only=True, show_password=False)
+        password_enabled=True, local_only=True)
 
-    assert "K7QF-3M9P-XR2D-8TZW" not in banner
-    assert "登入密碼" in banner and ".env" in banner
+    # 密碼只在資料庫（雜湊）與 .env 裡的面版上，啟動 banner 不印任何長相像密碼的字串
+    assert "K7QF" not in banner
+    assert "登入密碼" in banner
 
 
 def test_resolve_host_prefers_the_explicit_flags_and_then_the_saved_switch():

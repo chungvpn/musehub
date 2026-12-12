@@ -11,7 +11,7 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-192.png">
-<link rel="stylesheet" href="/static/styles.css?v=1.4.0">
+<link rel="stylesheet" href="/static/styles.css?v=1.4.1">
 </head>
 <body>
 
@@ -28,11 +28,6 @@
     </label>
     <button class="btn primary block" type="submit" id="login-btn">登入</button>
     <p id="login-error" class="error-text" role="alert"></p>
-    <div id="login-hint" class="login-hint hidden" role="note">
-      <strong>初次啟動已自動產生密碼</strong>
-      <code id="login-hint-value"></code>
-      <span>存在程式旁邊的 <code>.env</code>，登入後可在「設定」修改。這個提示只在這一台電腦上顯示。</span>
-    </div>
   </form>
 </section>
 
@@ -110,11 +105,17 @@
   <header class="sheet-head">
     <button class="icon-btn" id="btn-settings-close" aria-label="關閉">✕</button>
     <h2>設定</h2>
+    <button class="btn small ghost" id="btn-password-page" type="button"
+            title="設定或修改登入密碼">🔑 登入密碼</button>
     <button class="btn small primary" id="btn-add-bot">新增機器人</button>
   </header>
   <div class="sheet-body">
     <p class="hint">
       貼上各 Muse 帳號的 Cookie 或 API Key。所有金鑰都加密存在伺服器上，只有登入後才看得到狀態。
+    </p>
+    <p class="hint warn" id="settings-password-note" hidden>
+      目前<strong>沒有登入密碼</strong>：開啟 MuseHub 就直接進入主畫面。要保護這個服務，
+      請按右上「🔑 登入密碼」設定。
     </p>
     <div id="bot-list" class="bot-list"></div>
 
@@ -130,6 +131,10 @@
         <span class="switch" aria-hidden="true"></span>
         <span class="switch-label">開放區網連線（允許同 Wi-Fi 的手機連線）</span>
       </label>
+      <p class="hint warn hidden" id="lan-password-note">
+        目前未設定登入密碼，同一個 Wi-Fi 的手機連進來可以直接使用；如需保護，
+        請先按上方「🔑 登入密碼」設定。
+      </p>
       <div id="lan-body" class="lan-body hidden">
         <div class="lan-url-row">
           <span class="muted small">手機開啟</span>
@@ -149,21 +154,31 @@
       <p id="lan-error" class="error-text" role="alert"></p>
     </section>
 
-    <section class="settings-section" id="security-section" aria-labelledby="security-heading">
-      <h3 id="security-heading">🔑 修改登入密碼</h3>
-      <p class="hint">
-        新密碼會以雜湊（PBKDF2-SHA256）存在伺服器資料庫，不會以明文寫入設定檔；
-        修改後立即生效，容器更新或重建都不會還原成舊密碼。
-      </p>
+    <div class="danger-zone">
+      <button class="btn ghost" id="btn-logout">登出</button>
+      <span class="muted small" id="version-text"></span>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 登入密碼（設定 → 🔑 登入密碼） ============ -->
+<section id="password-screen" class="sheet-screen hidden" aria-label="登入密碼">
+  <header class="sheet-head">
+    <button class="icon-btn" id="btn-password-back" aria-label="返回設定">‹</button>
+    <h2>🔑 登入密碼</h2>
+  </header>
+  <div class="sheet-body">
+    <p class="hint" id="pw-state">—</p>
+    <section class="settings-section pw-card">
       <form id="password-form" class="form-grid password-form" autocomplete="off">
-        <label class="field">
+        <label class="field" id="pw-current-field">
           <span>目前密碼</span>
           <input id="pw-current" type="password" autocomplete="current-password"
-                 placeholder="輸入目前的登入密碼" maxlength="200" required>
+                 placeholder="輸入目前的登入密碼" maxlength="200">
         </label>
         <div class="form-row">
           <label class="field">
-            <span>新密碼（至少 6 碼）</span>
+            <span id="pw-new-label">新密碼（至少 6 碼）</span>
             <input id="pw-new" type="password" autocomplete="new-password"
                    placeholder="至少 6 碼" minlength="6" maxlength="200" required>
           </label>
@@ -174,17 +189,19 @@
           </label>
         </div>
         <div class="pw-actions">
-          <button class="btn primary" type="submit" id="pw-submit">修改登入密碼</button>
+          <button class="btn primary" type="submit" id="pw-submit">設定登入密碼</button>
           <span class="muted small" id="pw-meta"></span>
         </div>
         <p id="pw-error" class="error-text" role="alert"></p>
         <p id="pw-success" class="success-text hidden" role="status"></p>
       </form>
     </section>
-    <div class="danger-zone">
-      <button class="btn ghost" id="btn-logout">登出</button>
-      <span class="muted small" id="version-text"></span>
-    </div>
+    <p class="hint">
+      密碼以 PBKDF2-SHA256（20 萬輪＋隨機 salt）雜湊存在伺服器資料庫的 <code>kv</code> 表，
+      不會以明文寫入設定檔；設定後立即生效，之後開啟 MuseHub 或用手機連進來都要先輸入密碼。
+      <br>忘記密碼：關掉 MuseHub，刪掉 <code>data\musehub.db</code> 裡 <code>kv</code> 表
+      <code>auth.password_hash</code> 那一列再啟動，就會回到免密碼（請先備份 <code>data</code> 資料夾）。
+    </p>
   </div>
 </section>
 
@@ -198,6 +215,6 @@
   <img id="lightbox-img" alt="">
 </div>
 
-<script src="/static/app.js?v=1.4.0"></script>
+<script src="/static/app.js?v=1.4.1"></script>
 </body>
 </html>

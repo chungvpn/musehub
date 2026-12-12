@@ -98,9 +98,20 @@ class Security:
             self._hash_cache = stored
         return stored or self._hash_cache
 
+    def is_password_enabled(self) -> bool:
+        """Is there a login password at all?
+
+        A fresh desktop install has neither a ``HUB_PASSWORD`` in ``.env`` nor
+        a hash in the database, and is meant to open straight into the app;
+        ``False`` is what tells the gate to stay out of the way.
+        """
+        return bool(self.stored_hash() or self.password)
+
     @property
     def password_source(self) -> str:
-        return "database" if self.stored_hash() else "environment"
+        if self.stored_hash():
+            return "database"
+        return "environment" if self.password else "none"
 
     @property
     def password_changed_at(self) -> str:
@@ -110,7 +121,26 @@ class Security:
         stored = self.stored_hash()
         if stored:
             return verify_password_hash(supplied, stored)
+        if not self.password or not supplied:
+            # No password configured: nothing may match, not even an empty one.
+            return False
         return hmac.compare_digest(supplied.encode("utf-8"), self.password.encode("utf-8"))
+
+    def _store_hash(self, new: str) -> str:
+        stored = hash_password(new)
+        changed_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        self._write(PASSWORD_HASH_KEY, stored)
+        self._write(PASSWORD_CHANGED_KEY, changed_at)
+        self._hash_cache = stored
+        return changed_at
+
+    def set_password(self, new: str) -> str:
+        """Set the first password of an instance that had none. Returns the time."""
+        if self.is_password_enabled():
+            raise ValueError("已經有登入密碼，請用修改密碼。")
+        if len(new) < MIN_PASSWORD_LENGTH:
+            raise ValueError(f"新密碼至少需要 {MIN_PASSWORD_LENGTH} 碼。")
+        return self._store_hash(new)
 
     def change_password(self, current: str, new: str) -> str:
         """Verify ``current`` and store ``new`` hashed. Returns the change time."""
@@ -120,12 +150,7 @@ class Security:
             raise ValueError(f"新密碼至少需要 {MIN_PASSWORD_LENGTH} 碼。")
         if hmac.compare_digest(new.encode("utf-8"), current.encode("utf-8")):
             raise ValueError("新密碼與目前密碼相同，請換一組。")
-        stored = hash_password(new)
-        changed_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-        self._write(PASSWORD_HASH_KEY, stored)
-        self._write(PASSWORD_CHANGED_KEY, changed_at)
-        self._hash_cache = stored
-        return changed_at
+        return self._store_hash(new)
 
     def rate_limited(self, client: str, limit: int = 8, window: int = 600) -> bool:
         now = time.time()

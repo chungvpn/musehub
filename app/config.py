@@ -87,15 +87,17 @@ class Settings:
         )
         if not s.password and not s.allow_no_password:
             raise RuntimeError(
-                "HUB_PASSWORD 未設定。MuseHub 會把 Muse Cookie 與 API Key 保管在伺服器上，"
-                "必須設定登入密碼才能啟動（本機測試可設 HUB_ALLOW_NO_PASSWORD=1）。")
+                "HUB_PASSWORD 未設定。這個環境是伺服器部署（Docker／systemd），會把 Muse "
+                "Cookie 與 API Key 保管在伺服器上並對外開放，必須設定登入密碼才能啟動。"
+                "桌面版（MuseHub.exe）預設免密碼，由桌面入口自行允許；"
+                "本機測試可設 HUB_ALLOW_NO_PASSWORD=1。")
         if not s.secret:
             # Deriving from the password keeps restarts stable without an extra
             # variable, but changing the password then makes stored secrets
             # unreadable — documented in README.
-            s.secret = "password-derived:" + s.password
-        if not s.password:
-            s.password = "dev-open"
+            s.secret = "password-derived:" + (s.password or "no-password")
+        # No password is a valid state (fresh desktop install): the gate stays
+        # open until the user sets one from 設定 → 🔑 登入密碼.
         base = Path(s.db_path).parent
         base.mkdir(parents=True, exist_ok=True)
         s.upload_dir = os.getenv("HUB_UPLOAD_DIR") or str(base / "uploads")
