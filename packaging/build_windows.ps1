@@ -73,7 +73,8 @@ Write-Host "== 打包 MuseHub-win64.zip"
 Remove-Item -Recurse -Force package -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path package | Out-Null
 Copy-Item dist\MuseHub.exe package\MuseHub.exe
-Copy-Item "packaging\使用說明-Windows.txt" "package\使用說明.txt"
+# ASCII 檔名進 zip，避免解壓後在檔案總管變亂碼（內容仍是繁體中文）
+Copy-Item "packaging\使用說明-Windows.txt" "package\README-Windows.txt"
 Compress-Archive -Path package\* -DestinationPath MuseHub-win64.zip -Force
 Remove-Item -Recurse -Force package
 Get-Item MuseHub-win64.zip | Select-Object Name, Length
