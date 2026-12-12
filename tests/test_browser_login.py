@@ -218,6 +218,16 @@ class FakeFactory:
         return self.playwright
 
 
+@pytest.fixture(autouse=True)
+def _pretend_linux(monkeypatch):
+    """Pin the UA decision so these fakes behave the same on every runner.
+
+    The fakes never launch a browser, so the host OS should not decide which
+    branch is under test — CI runs the suite on Windows, the dev box on Linux.
+    """
+    monkeypatch.setattr(bl, "_PLATFORM_IS_WINDOWS", False)
+
+
 def build(page=None, cookies=None, **timeouts):
     page = page or FakePage()
     context = FakeContext(page, cookies)
