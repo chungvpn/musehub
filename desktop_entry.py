@@ -1,30 +1,50 @@
-"""MuseHub 桌面啟動入口 — 雙擊即用，手機用同一個網址連進來。
+"""MuseHub 桌面啟動入口 — 雙擊即用的獨立視窗版。
 
 `MuseHub.exe`（PyInstaller）與 `python desktop_entry.py` 都走這裡：
 
-1. 把 `data/` 與 `.env` 放在「執行檔旁邊」，不是程式碼目錄，也不是 %TEMP%，
-   所以重開、換版本、整包複製到另一台電腦，資料都還在。
+1. 把 `data/`（資料庫、上傳檔、`musehub.log`）與 `.env` 放在「執行檔旁邊」，
+   不是程式碼目錄，也不是 %TEMP%，所以重開、換版本、整包複製到另一台電腦，
+   資料都還在。
 2. 第一次啟動若沒有 `.env`（或裡面沒有密碼），自動產生一組 `HUB_SECRET`
-   與隨機密碼寫進 `.env`，並在終端機印出來；之後可在設定頁改密碼。
-3. 監聽 `0.0.0.0:8080`，印出本機網址、手機區網網址、終端機 QR Code 與
-   防火牆提示，讓手機掃一下就能用。
-4. `HUB_NO_BROWSER=1`（或 `--no-browser`）不自動開瀏覽器，方便自動化測試。
+   與隨機密碼寫進 `.env`；沒有終端機視窗時，這組密碼會顯示在「本機」登入頁
+   （區網進來的手機看不到）。
+3. 桌面版預設只監聽 `127.0.0.1:8080`。要讓同一個 Wi-Fi 的手機連，
+   在網頁「設定 → 手機區網連線」打開開關（會寫回 `.env` 的 `HUB_LAN_ENABLED`）。
+4. 前景是 `pywebview`（Windows 內建 Edge WebView2）的獨立視窗，沒有網址列；
+   按視窗右上角 X 會縮到系統匣，背景伺服器、Muse 連線與手機連線都不會斷。
+5. `HUB_NO_BROWSER=1`（或 `--no-browser`）＝無頭模式：不開任何視窗，
+   把啟動資訊（含「已啟動」、網址與登入密碼）印到 stdout 後直接跑伺服器，
+   供 GitHub Actions 的 smoke test 與自動化使用。
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import logging
 import os
 import secrets
 import socket
+import subprocess
 import sys
 import threading
+import time
 import traceback
 import webbrowser
 from pathlib import Path
 from typing import Mapping, MutableMapping
 
 from app import paths
+from app.desktop import (
+    DEFAULT_PORT,
+    LAN_HOST,
+    LOOPBACK_HOST,
+    DesktopController,
+    detect_lan_ip,
+    is_loopback,
+    lan_enabled,
+    truthy,
+)
 
 # desktop_entry builds the FastAPI app itself with the settings it just
 # bootstrapped; stop app.main from also creating one at import time with the
@@ -33,8 +53,7 @@ os.environ.setdefault("MUSEHUB_NO_AUTOAPP", "1")
 
 APP_TITLE = "MuseHub"
 PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I
-DEFAULT_PORT = 8080
-DEFAULT_HOST = "0.0.0.0"
+PASSWORD_AUTO_KEY = "HUB_PASSWORD_AUTO"
 
 _ENV_HEADER = """\
 # MuseHub 設定檔（MuseHub.exe 第一次啟動時自動建立）
@@ -43,6 +62,9 @@ _ENV_HEADER = """\
 
 # 登入密碼。可在網頁右上角「設定 → 修改密碼」改掉，改過後以資料庫內的為準。
 """
+
+_LOG_PATH: Path | None = None
+_LOG_LOCK = threading.Lock()
 
 
 # --------------------------------------------------------------------------- #
@@ -134,6 +156,9 @@ def bootstrap_env(env_path: Path,
         generated["HUB_SECRET"] = secrets.token_hex(32)
     if not (environ.get("HUB_PASSWORD") or "").strip():
         generated["HUB_PASSWORD"] = generate_password()
+        # Marks this password as "the one the exe generated", which is what
+        # allows the login page on the desktop itself to show it.
+        generated[PASSWORD_AUTO_KEY] = "1"
     for key, value in generated.items():
         environ[key] = value
 
@@ -147,36 +172,23 @@ def bootstrap_env(env_path: Path,
     return generated
 
 
-# --------------------------------------------------------------------------- #
-# 區網位址 / QR
-# --------------------------------------------------------------------------- #
+def initial_password_hint(env_path: Path,
+                          environ: Mapping[str, str] | None = None) -> str:
+    """The auto-generated password while it is still the one in use, else ``""``.
 
-def detect_lan_ip(timeout: float = 0.4) -> str:
-    """The IPv4 address a phone on the same Wi-Fi should use.
-
-    Connecting a UDP socket to a public address does not send a packet; it only
-    makes the OS pick the interface it would use for the internet, which is the
-    one the phone can reach. Falls back to hostname resolution, then loopback.
+    Only ``.env`` values that ``bootstrap_env`` generated are candidates: a
+    password the user typed there by hand is never echoed on the login page.
     """
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.settimeout(timeout)
-        sock.connect(("8.8.8.8", 80))
-        ip = sock.getsockname()[0]
-    except OSError:
-        ip = ""
-    finally:
-        sock.close()
-    if ip and not ip.startswith("127."):
-        return ip
-    try:
-        for candidate in socket.gethostbyname_ex(socket.gethostname())[2]:
-            if candidate and not candidate.startswith(("127.", "169.254.")):
-                return candidate
-    except OSError:
-        pass
-    return "127.0.0.1"
+    environ = os.environ if environ is None else environ
+    values = load_env_file(env_path)
+    if not truthy(values.get(PASSWORD_AUTO_KEY)):
+        return ""
+    return (environ.get("HUB_PASSWORD") or values.get("HUB_PASSWORD") or "").strip()
 
+
+# --------------------------------------------------------------------------- #
+# 終端機 QR（無頭模式用；圖形版由網頁直接顯示 QR 圖）
+# --------------------------------------------------------------------------- #
 
 def qr_lines(text: str, *, border: int = 2) -> list[str]:
     """Terminal QR code using half blocks (one character per module).
@@ -211,8 +223,173 @@ def qr_lines(text: str, *, border: int = 2) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
-# 終端機輸出
+# 沒有終端機時的輸出（console=False 的 exe）
 # --------------------------------------------------------------------------- #
+
+class _NullStream:
+    """Stand-in for ``sys.stdout`` when a windowed build has no console."""
+
+    encoding = "utf-8"
+    errors = "replace"
+
+    def write(self, text: str) -> int:
+        return len(text or "")
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return False
+
+    def reconfigure(self, **_kwargs) -> None:
+        pass
+
+
+def _open_std_handle(handle_id: int):
+    """Wrap an inherited Windows std handle as a text stream (or ``None``).
+
+    A double-clicked GUI process has no console and CPython leaves
+    ``sys.stdout`` as ``None``, so ``print`` would raise ``AttributeError``.
+    When a parent redirected the output — which is what the Windows smoke test
+    does with ``Start-Process -RedirectStandardOutput`` — the handle is valid,
+    and reopening it keeps the startup banner in the file the test reads.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        import msvcrt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetStdHandle.restype = ctypes.c_void_p
+        kernel32.GetStdHandle.argtypes = [ctypes.c_uint32]
+        raw = kernel32.GetStdHandle(ctypes.c_uint32(handle_id & 0xFFFFFFFF))
+        if not raw or raw == 2 ** 64 - 1:
+            return None
+        fd = msvcrt.open_osfhandle(raw, os.O_WRONLY)
+        return os.fdopen(fd, "w", encoding="utf-8", errors="replace", buffering=1)
+    except Exception:
+        return None
+
+
+def _ensure_std_streams() -> None:
+    """Give ``sys.stdout``/``sys.stderr`` a destination even without a console."""
+    for name, handle_id in (("stdout", -11), ("stderr", -12)):
+        if getattr(sys, name, None) is not None:
+            continue
+        setattr(sys, name, _open_std_handle(handle_id) or _NullStream())
+
+
+def setup_log_file(data_dir: Path) -> Path | None:
+    """Mirror everything the exe prints into ``data/musehub.log``."""
+    global _LOG_PATH
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        path = data_dir / "musehub.log"
+        with contextlib.suppress(OSError):
+            if path.exists() and path.stat().st_size > 2_000_000:
+                path.replace(path.with_name("musehub.log.old"))
+        _LOG_PATH = path
+        handler = logging.FileHandler(path, encoding="utf-8")
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        root = logging.getLogger()
+        if not any(isinstance(h, logging.FileHandler) for h in root.handlers):
+            root.addHandler(handler)
+        root.setLevel(logging.INFO)
+        return path
+    except OSError:
+        _LOG_PATH = None
+        return None
+
+
+def _log(text: str) -> None:
+    if _LOG_PATH is None:
+        return
+    try:
+        with _LOG_LOCK, _LOG_PATH.open("a", encoding="utf-8") as handle:
+            handle.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+    except OSError:
+        pass
+
+
+def _emit(text: str) -> bool:
+    """Write one line to ``sys.stdout``; ``False`` if that is not possible."""
+    stream = sys.stdout
+    if stream is None:
+        return False
+    try:
+        stream.write(text + "\n")
+        stream.flush()
+        return True
+    except UnicodeEncodeError:
+        # Very old console without UTF-8: drop the box drawing, keep the URLs.
+        try:
+            stream.write(text.encode("ascii", "replace").decode("ascii") + "\n")
+            stream.flush()
+            return True
+        except Exception:
+            return False
+    except Exception:
+        return False
+
+
+def _print(text: str) -> None:
+    """Print to whatever stdout is (console, redirected file or nothing).
+
+    Never raises: a windowed build can have no stdout at all, and the Windows
+    smoke test reads a redirected file whose handle we may have to reopen.
+    """
+    _log(text)
+    if _emit(text):
+        return
+    reopened = _open_std_handle(-11)
+    if reopened is None:
+        return
+    sys.stdout = reopened
+    _emit(text)
+
+
+def _message_box(text: str, *, title: str = APP_TITLE, error: bool = False) -> None:
+    """Tell the user something when there is no console to print to."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        flags = 0x10 if error else 0x40  # MB_ICONERROR / MB_ICONINFORMATION
+        ctypes.windll.user32.MessageBoxW(None, str(text), title, flags)
+    except Exception:
+        pass
+
+
+def _pause(message: str) -> None:
+    try:
+        input(message)
+    except (EOFError, KeyboardInterrupt, OSError, AttributeError):
+        pass
+
+
+def _report_and_hold(message: str, *, error: bool = True) -> None:
+    """Show a startup problem: console build keeps a window, exe gets a dialog."""
+    _print(message)
+    if not paths.is_frozen():
+        return
+    if _stdout_looks_interactive():
+        _pause("按 Enter 結束…")
+        return
+    _message_box(message, error=error)
+
+
+def _stdout_looks_interactive() -> bool:
+    try:
+        return bool(sys.stdout and sys.stdout.isatty())
+    except Exception:
+        return False
+
 
 def enable_utf8_console() -> None:
     """Let cmd.exe print 中文 and the QR half-blocks."""
@@ -231,28 +408,37 @@ def enable_utf8_console() -> None:
             pass
 
 
+# --------------------------------------------------------------------------- #
+# 啟動 banner
+# --------------------------------------------------------------------------- #
+
 def startup_banner(*, version: str, local_url: str, lan_url: str, data_dir: Path,
                    generated: Mapping[str, str], env_path: Path,
                    password_from_env: bool, show_qr: bool = True,
-                   local_only: bool = False) -> str:
+                   local_only: bool = False, show_password: bool = True) -> str:
     """The block printed once the server is about to listen."""
     rule = "=" * 62
     thin = "-" * 62
     out: list[str] = [rule, f"  {APP_TITLE} {version}  已啟動（Windows 版）", thin,
                       f"  本機開啟：  {local_url}"]
     if local_only:
-        out.append("  手機開啟：  （未開放：目前只監聽本機，要用手機請用預設的 --host 0.0.0.0）")
+        out.append("  手機開啟：  未開放（目前只監聽本機）")
+        out.append("              要用手機連：網頁「設定 → 手機區網連線」打開開關")
     else:
         out.append(f"  手機開啟：  {lan_url}")
-        if lan_url.split("//")[-1].split(":")[0] in ("127.0.0.1", "localhost"):
+        if is_loopback(lan_url.split("//")[-1].split(":")[0]):
             out.append("              （沒有偵測到區網 IP，請確認這台電腦已連上 Wi-Fi／網路線）")
         else:
             out.append("              （手機連同一個 Wi-Fi，或直接掃下面的 QR Code）")
     out.append(f"  資料位置：  {data_dir}")
+
     if "HUB_PASSWORD" in generated:
-        out.append(f"  登入密碼：  {generated['HUB_PASSWORD']}   ← 自動產生，已存到 .env")
+        if show_password:
+            out.append(f"  登入密碼：  {generated['HUB_PASSWORD']}   ← 自動產生，已存到 .env")
+        else:
+            out.append("  登入密碼：  自動產生，已存到 .env（本機開啟的登入頁會顯示）")
     elif password_from_env:
-        out.append(f"  登入密碼：  .env 內的 HUB_PASSWORD（如需重設請刪掉 .env 再啟動）")
+        out.append("  登入密碼：  .env 內的 HUB_PASSWORD（如需重設請刪掉 .env 再啟動）")
     else:
         out.append("  登入密碼：  使用 .env 內的 HUB_PASSWORD")
 
@@ -266,33 +452,18 @@ def startup_banner(*, version: str, local_url: str, lan_url: str, data_dir: Path
         thin,
         "  ※ 第一次開啟若跳出「Windows 防火牆」通知，請勾選「私人網路」再按",
         "     「允許存取」，手機才連得到；公用網路不要勾。",
-        "  ※ 這個視窗關掉就等於關閉 MuseHub；要停止請按 Ctrl+C 或直接關視窗。",
+        "  ※ 要停止 MuseHub：系統匣圖示右鍵 →「結束 MuseHub」。",
         rule,
     ])
     return "\n".join(out)
 
 
-def _print(text: str) -> None:
-    try:
-        print(text, flush=True)
-    except UnicodeEncodeError:
-        # Very old console without UTF-8: drop the box drawing, keep the URLs.
-        print(text.encode("ascii", "replace").decode("ascii"), flush=True)
-
-
-def _pause(message: str) -> None:
-    try:
-        input(message)
-    except (EOFError, KeyboardInterrupt):
-        pass
-
-
 # --------------------------------------------------------------------------- #
-# 啟動
+# 連線埠 / 位址
 # --------------------------------------------------------------------------- #
 
 def _env_flag(name: str) -> bool:
-    return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
+    return truthy(os.getenv(name) or "")
 
 
 def port_in_use(host: str, port: int) -> bool:
@@ -310,13 +481,13 @@ def port_in_use(host: str, port: int) -> bool:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=APP_TITLE,
-        description="MuseHub 桌面版：啟動後用瀏覽器開啟，手機可透過同一個 Wi-Fi 連線。")
-    parser.add_argument("--host", default="", help=f"監聽位址（預設 {DEFAULT_HOST}，"
-                                                   "只給本機用可設 127.0.0.1）")
+        description="MuseHub 桌面版：獨立視窗，手機可透過同一個 Wi-Fi 連線。")
+    parser.add_argument("--host", default="", help="監聽位址（預設 127.0.0.1；"
+                                                   f"要開放區網可設 {LAN_HOST}）")
     parser.add_argument("--port", type=int, default=0, help=f"連接埠（預設 {DEFAULT_PORT}）")
     parser.add_argument("--data-dir", default="", help="資料夾（資料庫、上傳檔、.env 所在）")
     parser.add_argument("--no-browser", action="store_true",
-                        help="不要自動開瀏覽器（等同 HUB_NO_BROWSER=1）")
+                        help="不開視窗，只在這個終端機跑伺服器（等同 HUB_NO_BROWSER=1）")
     parser.add_argument("--version", action="store_true", help="只印出版本後結束")
     return parser
 
@@ -335,63 +506,308 @@ def resolve_port(args_port: int, environ: Mapping[str, str] | None = None) -> in
     return DEFAULT_PORT
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    enable_utf8_console()
+def resolve_host(args_host: str, environ: Mapping[str, str] | None = None) -> str:
+    """``--host`` > ``HUB_HOST`` > ``HUB_LAN_ENABLED`` > 只聽本機."""
+    environ = os.environ if environ is None else environ
+    explicit = (args_host or "").strip()
+    if explicit:
+        return explicit
+    env_host = (environ.get("HUB_HOST") or "").strip()
+    if env_host:
+        return env_host
+    return LAN_HOST if lan_enabled(environ) else LOOPBACK_HOST
 
-    from app.main import VERSION
 
-    if args.version:
-        print(f"{APP_TITLE} {VERSION}")
-        return 0
+# --------------------------------------------------------------------------- #
+# 瀏覽器退階（沒有 WebView2 時的獨立視窗）
+# --------------------------------------------------------------------------- #
 
-    if args.data_dir:
-        os.environ["HUB_DATA_DIR"] = args.data_dir
-    data_dir = paths.data_dir()
+def _browser_candidates() -> list[Path]:
+    """Edge first (every Windows 10/11 has it), then Chrome."""
+    bases = [os.getenv("ProgramFiles(x86)"), os.getenv("ProgramFiles"),
+             os.getenv("LOCALAPPDATA"), os.getenv("ProgramW6432")]
+    names = [
+        ("Microsoft", "Edge", "Application", "msedge.exe"),
+        ("Google", "Chrome", "Application", "chrome.exe"),
+    ]
+    found: list[Path] = []
+    for base in bases:
+        if not base:
+            continue
+        for parts in names:
+            path = Path(base).joinpath(*parts)
+            if path.is_file() and path not in found:
+                found.append(path)
+    return found
+
+
+def _open_app_window(url: str, profile_dir: Path | None = None) -> bool:
+    """Open an ``--app=`` window (no address bar) in Edge or Chrome."""
+    for exe in _browser_candidates():
+        args = [str(exe), f"--app={url}", "--window-size=1280,880"]
+        if profile_dir is not None:
+            with contextlib.suppress(OSError):
+                profile_dir.mkdir(parents=True, exist_ok=True)
+            args.append(f"--user-data-dir={profile_dir}")
+        try:
+            subprocess.Popen(args, close_fds=True)
+            _log(f"以獨立視窗開啟：{exe}")
+            return True
+        except OSError as exc:
+            _log(f"無法啟動 {exe}：{exc}")
     try:
-        data_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        print(f"無法建立資料夾 {data_dir}：{exc}")
-        return 1
-    os.environ.setdefault("MUSEHUB_DB", str(data_dir / "musehub.db"))
-    os.environ.setdefault("HUB_UPLOAD_DIR", str(data_dir / "uploads"))
+        webbrowser.open(url)
+        return True
+    except Exception:
+        return False
 
-    env_path = paths.env_file()
-    generated = bootstrap_env(env_path)
-    password_from_env = "HUB_PASSWORD" not in generated
 
-    host = (args.host or os.getenv("HUB_HOST") or DEFAULT_HOST).strip() or DEFAULT_HOST
-    port = resolve_port(args.port)
-    local_only = host in ("127.0.0.1", "localhost", "::1")
-    lan_ip = host if local_only else detect_lan_ip()
-    lan_host = lan_ip or "127.0.0.1"
-    local_url = f"http://127.0.0.1:{port}"
-    lan_url = f"http://{lan_host}:{port}"
+def webview2_available() -> bool:
+    """Is the Edge WebView2 runtime installed? (mshtml/IE would break the UI.)"""
+    if os.name != "nt":
+        return False
+    runtime_keys = ("{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+                    "{2CD8A007-E189-409D-A2C8-9AF4EF3C72AA}")
+    try:
+        import winreg
+    except ImportError:  # pragma: no cover - Windows only
+        winreg = None  # type: ignore[assignment]
+    if winreg is not None:
+        for hive_name in ("HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE"):
+            hive = getattr(winreg, hive_name, None)
+            if hive is None:
+                continue
+            for key in runtime_keys:
+                for prefix in ("SOFTWARE", r"SOFTWARE\WOW6432Node"):
+                    sub = rf"{prefix}\Microsoft\EdgeUpdate\Clients\{key}"
+                    try:
+                        with winreg.OpenKey(hive, sub) as handle:
+                            version, _ = winreg.QueryValueEx(handle, "pv")
+                    except OSError:
+                        continue
+                    if version and str(version) not in ("", "0", "0.0.0.0"):
+                        return True
+    for base in (os.getenv("ProgramFiles(x86)"), os.getenv("ProgramFiles"),
+                 os.getenv("LOCALAPPDATA")):
+        if base and Path(base).joinpath("Microsoft", "EdgeWebView", "Application").is_dir():
+            return True
+    return False
 
-    if port_in_use(host, port):
-        print(f"連接埠 {port} 已被其他程式占用。請改用：MuseHub.exe --port {port + 1}")
-        if paths.is_frozen():
-            _pause("按 Enter 結束…")
-        return 1
 
+# --------------------------------------------------------------------------- #
+# 系統匣
+# --------------------------------------------------------------------------- #
+
+def _tray_image():
+    """The tray icon: the packaged .ico, else the PWA icon, else nothing."""
+    try:
+        from PIL import Image
+    except Exception:
+        return None
+    for candidate in (paths.bundle_root() / "packaging" / "icon.ico",
+                      paths.bundle_root() / "app" / "static" / "icons" / "icon-192.png",
+                      paths.executable_dir() / "packaging" / "icon.ico"):
+        try:
+            if candidate.is_file():
+                with Image.open(candidate) as image:
+                    return image.convert("RGBA").resize((64, 64))
+        except Exception:
+            continue
+    return None
+
+
+def _start_tray(controller: DesktopController, *, url: str, window=None,
+                quitting: threading.Event | None = None, data_dir: Path | None = None):
+    """A tray icon with 開啟視窗／在瀏覽器開啟／結束, or ``None`` if unavailable."""
+    try:
+        import pystray
+    except Exception as exc:
+        _log(f"pystray 無法載入，沒有系統匣圖示：{exc}")
+        return None
+    image = _tray_image()
+    if image is None:
+        _log("找不到系統匣圖示檔，略過系統匣。")
+        return None
+
+    quitting = quitting or threading.Event()
+
+    def _open(icon, item=None):
+        if window is not None:
+            try:
+                window.show()
+                return
+            except Exception as exc:
+                _log(f"無法顯示視窗，改用瀏覽器：{exc}")
+        _open_app_window(url)
+
+    def _open_browser(icon, item=None):
+        try:
+            webbrowser.open(url)
+        except Exception:
+            _open_app_window(url)
+
+    def _open_folder(icon, item=None):
+        if data_dir is None:
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(str(data_dir))  # type: ignore[attr-defined]
+            else:
+                webbrowser.open(data_dir.as_uri())
+        except Exception as exc:
+            _log(f"無法開啟資料夾：{exc}")
+
+    def _quit(icon, item=None):
+        quitting.set()
+        _log("使用者從系統匣結束 MuseHub。")
+        try:
+            icon.stop()
+        except Exception:
+            pass
+        if window is not None:
+            try:
+                window.destroy()
+            except Exception as exc:
+                _log(f"關閉視窗失敗：{exc}")
+
+    menu = pystray.Menu(
+        pystray.MenuItem("開啟 MuseHub 視窗", _open, default=True),
+        pystray.MenuItem("在瀏覽器開啟", _open_browser),
+        pystray.MenuItem("開啟資料夾", _open_folder, enabled=data_dir is not None),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("結束 MuseHub", _quit),
+    )
+    try:
+        icon = pystray.Icon("MuseHub", image, f"{APP_TITLE} — {url}", menu)
+        threading.Thread(target=_icon_run, args=(icon,), name="musehub-tray",
+                         daemon=True).start()
+        return icon
+    except Exception as exc:
+        _log(f"系統匣建立失敗：{exc}")
+        return None
+
+
+def _icon_run(icon) -> None:
+    try:
+        icon.run()
+    except Exception:
+        logging.getLogger("musehub.desktop").exception("系統匣執行緒結束")
+
+
+def _stop_tray(icon) -> None:
+    if icon is None:
+        return
+    with contextlib.suppress(Exception):
+        icon.stop()
+
+
+# --------------------------------------------------------------------------- #
+# 視窗
+# --------------------------------------------------------------------------- #
+
+def _run_window(controller: DesktopController, *, url: str, data_dir: Path) -> int:
+    """Foreground window: pywebview on WebView2, or an ``--app`` browser window."""
+    if not webview2_available():
+        _log("找不到 Edge WebView2，改用 Edge/Chrome 獨立視窗。")
+        return _run_browser_window(controller, url=url, data_dir=data_dir)
+
+    try:
+        import webview
+    except Exception as exc:
+        _log(f"pywebview 無法載入（{exc}），改用 Edge/Chrome 獨立視窗。")
+        return _run_browser_window(controller, url=url, data_dir=data_dir)
+
+    quitting = threading.Event()
+    state: dict = {"tray": None}
+
+    try:
+        window = webview.create_window(APP_TITLE, url, width=1280, height=880,
+                                       min_size=(900, 620))
+    except Exception as exc:
+        _log(f"建立視窗失敗（{exc}），改用 Edge/Chrome 獨立視窗。")
+        return _run_browser_window(controller, url=url, data_dir=data_dir)
+
+    def _on_closing():
+        # X → hide to the tray, so the server, the Muse connections and the
+        # phone on the same Wi-Fi keep running. 結束 from the tray really quits.
+        if quitting.is_set() or state["tray"] is None:
+            return False
+        with contextlib.suppress(Exception):
+            window.hide()
+        return True
+
+    with contextlib.suppress(Exception):
+        window.events.closing += _on_closing
+
+    state["tray"] = _start_tray(controller, url=url, window=window, quitting=quitting,
+                                data_dir=data_dir)
+    try:
+        webview.start(gui="edgechromium", debug=False, private_mode=False,
+                      storage_path=str(data_dir / "webview"))
+        return 0
+    except Exception as exc:
+        _log(f"獨立視窗啟動失敗（{exc}），改用 Edge/Chrome 獨立視窗。")
+        return _run_browser_window(controller, url=url, data_dir=data_dir)
+    finally:
+        _stop_tray(state["tray"])
+
+
+def _run_browser_window(controller: DesktopController, *, url: str,
+                        data_dir: Path) -> int:
+    """Fallback: an ``--app`` browser window; the tray keeps the process alive."""
+    quitting = threading.Event()
+    opened = _open_app_window(url, profile_dir=data_dir / "browser-profile")
+    tray = _start_tray(controller, url=url, window=None, quitting=quitting,
+                       data_dir=data_dir)
+    if tray is None:
+        _message_box(
+            "MuseHub 已在背景執行。\n\n"
+            f"網址：{url}\n"
+            f"資料夾：{data_dir}\n\n"
+            "這個版本無法建立系統匣圖示，要結束請用「工作管理員」結束 MuseHub.exe。",
+            error=False)
+        while not quitting.is_set():
+            time.sleep(0.5)
+        return 0
+    if not opened:
+        _message_box(f"找不到 Edge 或 Chrome。\n請用瀏覽器開啟：{url}", error=True)
+    while not quitting.is_set():
+        time.sleep(0.3)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# 啟動模式
+# --------------------------------------------------------------------------- #
+
+def _serve_headless(*, version: str, host: str, port: int, data_dir: Path,
+                    env_path: Path, generated: Mapping[str, str],
+                    password_from_env: bool) -> int:
+    """No window at all: banner on stdout, uvicorn on the main thread."""
     from app.config import Settings
     from app.main import create_app
 
-    settings = Settings.from_env()
-    app = create_app(settings)
+    local_only = is_loopback(host)
+    lan_ip = host if local_only else detect_lan_ip()
+    local_url = f"http://127.0.0.1:{port}"
+    lan_url = f"http://{lan_ip or '127.0.0.1'}:{port}"
 
-    _print(startup_banner(version=VERSION, local_url=local_url, lan_url=lan_url,
+    if port_in_use(host, port):
+        _report_and_hold(f"連接埠 {port} 已被其他程式占用。請改用：MuseHub.exe --port {port + 1}")
+        return 1
+
+    try:
+        settings = Settings.from_env()
+        app = create_app(settings,
+                         initial_password=initial_password_hint(env_path))
+    except RuntimeError as exc:
+        _report_and_hold(str(exc))
+        return 1
+
+    _print(startup_banner(version=version, local_url=local_url, lan_url=lan_url,
                           data_dir=data_dir, generated=generated, env_path=env_path,
-                          password_from_env=password_from_env, local_only=local_only))
-
-    open_browser = not (args.no_browser or _env_flag("HUB_NO_BROWSER"))
-    if open_browser:
-        def _open() -> None:
-            try:
-                webbrowser.open(local_url)
-            except Exception:
-                pass
-        threading.Timer(1.5, _open).start()
+                          password_from_env=password_from_env,
+                          local_only=local_only))
 
     try:
         import uvicorn
@@ -403,24 +819,110 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     except OSError as exc:
-        print(f"啟動時發生網路錯誤：{exc}")
-        if paths.is_frozen():
-            _pause("按 Enter 結束…")
+        _report_and_hold(f"啟動時發生網路錯誤：{exc}")
         return 1
-    print("\nMuseHub 已停止。")
+    _print("\nMuseHub 已停止。")
     return 0
 
 
+def _serve_desktop(*, version: str, host: str, port: int, data_dir: Path,
+                   env_path: Path, generated: Mapping[str, str],
+                   password_from_env: bool) -> int:
+    """The double-clicked experience: independent window + tray."""
+    from app.config import Settings
+    from app.main import create_app
+
+    if port_in_use(host, port):
+        _report_and_hold(f"連接埠 {port} 已被其他程式占用。\n\n"
+                         f"請改用：MuseHub.exe --port {port + 1}")
+        return 1
+
+    holder: list[DesktopController] = []
+
+    def app_factory():
+        controller = holder[0] if holder else None
+        return create_app(Settings.from_env(), desktop=controller,
+                          initial_password=initial_password_hint(env_path))
+
+    controller = DesktopController(app_factory, host=host, port=port,
+                                   env_path=env_path)
+    holder.append(controller)
+    try:
+        controller.start()
+    except Exception as exc:
+        _report_and_hold(f"無法啟動 MuseHub 伺服器：{exc}")
+        return 1
+
+    status = controller.status()
+    _print(startup_banner(version=version, local_url=status["local_url"],
+                          lan_url=status["lan_url"] or status["local_url"],
+                          data_dir=data_dir, generated=generated, env_path=env_path,
+                          password_from_env=password_from_env,
+                          local_only=not status["lan_enabled"],
+                          show_password=False))
+    try:
+        code = _run_window(controller, url=status["local_url"], data_dir=data_dir)
+    finally:
+        controller.stop()
+    _log("MuseHub 已停止。")
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    _ensure_std_streams()
+    enable_utf8_console()
+
+    from app.main import VERSION
+
+    if args.version:
+        _print(f"{APP_TITLE} {VERSION}")
+        return 0
+
+    if args.data_dir:
+        os.environ["HUB_DATA_DIR"] = args.data_dir
+    data_dir = paths.data_dir()
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        _report_and_hold(f"無法建立資料夾 {data_dir}：{exc}")
+        return 1
+    os.environ.setdefault("MUSEHUB_DB", str(data_dir / "musehub.db"))
+    os.environ.setdefault("HUB_UPLOAD_DIR", str(data_dir / "uploads"))
+    setup_log_file(data_dir)
+
+    env_path = paths.env_file()
+    generated = bootstrap_env(env_path)
+    password_from_env = "HUB_PASSWORD" not in generated
+
+    host = resolve_host(args.host)
+    port = resolve_port(args.port)
+
+    headless = args.no_browser or _env_flag("HUB_NO_BROWSER")
+    runner = _serve_headless if headless else _serve_desktop
+    try:
+        return runner(version=VERSION, host=host, port=port, data_dir=data_dir,
+                      env_path=env_path, generated=generated,
+                      password_from_env=password_from_env)
+    except KeyboardInterrupt:
+        return 0
+
+
 def _run_guarded() -> int:
-    """Keep the console window open on a double-clicked exe when something fails."""
+    """Keep the process alive on a double-clicked exe when something fails."""
     try:
         return main()
     except SystemExit:
         raise
     except BaseException:
-        traceback.print_exc()
+        text = traceback.format_exc()
+        try:
+            _ensure_std_streams()
+        except Exception:
+            pass
+        _print(text)
         if paths.is_frozen():
-            _pause("\n發生錯誤，請把上面的訊息截圖回報。按 Enter 結束…")
+            _report_and_hold("MuseHub 發生未預期的錯誤，詳細訊息已寫入 data\\musehub.log。")
         return 1
 
 

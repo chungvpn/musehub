@@ -11,7 +11,7 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-192.png">
-<link rel="stylesheet" href="/static/styles.css?v=1.3.2">
+<link rel="stylesheet" href="/static/styles.css?v=1.4.0">
 </head>
 <body>
 
@@ -28,6 +28,11 @@
     </label>
     <button class="btn primary block" type="submit" id="login-btn">登入</button>
     <p id="login-error" class="error-text" role="alert"></p>
+    <div id="login-hint" class="login-hint hidden" role="note">
+      <strong>初次啟動已自動產生密碼</strong>
+      <code id="login-hint-value"></code>
+      <span>存在程式旁邊的 <code>.env</code>，登入後可在「設定」修改。這個提示只在這一台電腦上顯示。</span>
+    </div>
   </form>
 </section>
 
@@ -113,6 +118,37 @@
     </p>
     <div id="bot-list" class="bot-list"></div>
 
+    <section class="settings-section" id="lan-section" hidden aria-labelledby="lan-heading">
+      <h3 id="lan-heading">📱 手機區網連線</h3>
+      <p class="hint">
+        預設只有這台電腦能連（127.0.0.1）。打開下面的開關，同一個 Wi-Fi 的手機或平板
+        就能用這個視窗背後的同一個服務；關掉就馬上收回。設定會存到程式旁邊的
+        <code>.env</code>（<code>HUB_LAN_ENABLED</code>），下次啟動照舊。
+      </p>
+      <label class="switch-row" for="lan-toggle">
+        <input type="checkbox" id="lan-toggle">
+        <span class="switch" aria-hidden="true"></span>
+        <span class="switch-label">開放區網連線（允許同 Wi-Fi 的手機連線）</span>
+      </label>
+      <div id="lan-body" class="lan-body hidden">
+        <div class="lan-url-row">
+          <span class="muted small">手機開啟</span>
+          <code id="lan-url" class="lan-url">—</code>
+          <button class="btn small ghost" type="button" id="lan-copy">複製</button>
+        </div>
+        <div class="lan-qr">
+          <img id="lan-qr-img" width="176" height="176" alt="手機掃碼連線的 QR Code">
+          <span class="muted small">手機相機對著 QR Code 掃一下即可開啟</span>
+        </div>
+        <p class="hint">
+          ※ 第一次開啟時 Windows 會問防火牆，請勾「私人網路」再按「允許存取」；
+          公用網路不要勾。公用 Wi-Fi（咖啡廳、機場）請把這個開關關掉。
+        </p>
+      </div>
+      <p id="lan-status" class="muted small"></p>
+      <p id="lan-error" class="error-text" role="alert"></p>
+    </section>
+
     <section class="settings-section" id="security-section" aria-labelledby="security-heading">
       <h3 id="security-heading">🔑 修改登入密碼</h3>
       <p class="hint">
@@ -162,6 +198,6 @@
   <img id="lightbox-img" alt="">
 </div>
 
-<script src="/static/app.js?v=1.3.2"></script>
+<script src="/static/app.js?v=1.4.0"></script>
 </body>
 </html>

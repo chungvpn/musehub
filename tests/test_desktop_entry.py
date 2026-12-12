@@ -36,13 +36,24 @@ def test_bootstrap_env_creates_secret_and_password_and_writes_them(tmp_path):
 
     generated = entry.bootstrap_env(env_path, environ, write=True)
 
-    assert set(generated) == {"HUB_SECRET", "HUB_PASSWORD"}
+    assert set(generated) == {"HUB_SECRET", "HUB_PASSWORD", "HUB_PASSWORD_AUTO"}
     assert len(generated["HUB_SECRET"]) == 64
     assert len(generated["HUB_PASSWORD"]) >= 16
     assert environ["HUB_PASSWORD"] == generated["HUB_PASSWORD"]
     written = entry.load_env_file(env_path)
     assert written["HUB_PASSWORD"] == generated["HUB_PASSWORD"]
     assert written["HUB_SECRET"] == generated["HUB_SECRET"]
+    # 標記「這是程式自己產生的密碼」，登入頁才能在這一台電腦上提示它
+    assert written["HUB_PASSWORD_AUTO"] == "1"
+    assert entry.initial_password_hint(env_path) == generated["HUB_PASSWORD"]
+
+
+def test_bootstrap_env_does_not_mark_a_password_the_user_typed(tmp_path):
+    env_path = tmp_path / ".env"
+    env_path.write_text("HUB_PASSWORD=my-own-password\nHUB_SECRET=s\n", encoding="utf-8")
+
+    assert entry.bootstrap_env(env_path, {}) == {}
+    assert entry.initial_password_hint(env_path) == ""
 
 
 def test_bootstrap_env_is_stable_on_second_start(tmp_path):
@@ -123,26 +134,32 @@ class _FakeSocket:
 
 
 def test_detect_lan_ip_uses_the_interface_the_os_would_use(monkeypatch):
+    import app.desktop as desktop
+
     fake = _FakeSocket("192.168.1.23")
-    monkeypatch.setattr(entry.socket, "socket", lambda *a, **k: fake)
+    monkeypatch.setattr(desktop.socket, "socket", lambda *a, **k: fake)
 
     assert entry.detect_lan_ip() == "192.168.1.23"
     assert fake.closed is True
 
 
 def test_detect_lan_ip_falls_back_to_hostname(monkeypatch):
-    monkeypatch.setattr(entry.socket, "socket",
+    import app.desktop as desktop
+
+    monkeypatch.setattr(desktop.socket, "socket",
                         lambda *a, **k: _FakeSocket(fail=True))
-    monkeypatch.setattr(entry.socket, "gethostbyname_ex",
+    monkeypatch.setattr(desktop.socket, "gethostbyname_ex",
                         lambda _host: ("pc", [], ["169.254.3.4", "10.0.0.7"]))
 
     assert entry.detect_lan_ip() == "10.0.0.7"
 
 
 def test_detect_lan_ip_returns_loopback_when_offline(monkeypatch):
-    monkeypatch.setattr(entry.socket, "socket",
+    import app.desktop as desktop
+
+    monkeypatch.setattr(desktop.socket, "socket",
                         lambda *a, **k: _FakeSocket(fail=True))
-    monkeypatch.setattr(entry.socket, "gethostbyname_ex",
+    monkeypatch.setattr(desktop.socket, "gethostbyname_ex",
                         lambda _host: ("pc", [], ["127.0.0.1"]))
 
     assert entry.detect_lan_ip() == "127.0.0.1"
@@ -169,7 +186,7 @@ def test_qr_lines_returns_nothing_without_the_optional_package(monkeypatch):
 
 def test_banner_shows_both_urls_password_firewall_and_qr(tmp_path):
     banner = entry.startup_banner(
-        version="1.3.2", local_url="http://127.0.0.1:8080",
+        version="1.4.0", local_url="http://127.0.0.1:8080",
         lan_url="http://192.168.1.23:8080", data_dir=tmp_path,
         generated={"HUB_PASSWORD": "K7QF-3M9P-XR2D-8TZW"},
         env_path=tmp_path / ".env", password_from_env=False)
@@ -184,7 +201,7 @@ def test_banner_shows_both_urls_password_firewall_and_qr(tmp_path):
 
 def test_banner_hides_existing_password_and_warns_without_lan_ip(tmp_path):
     banner = entry.startup_banner(
-        version="1.3.2", local_url="http://127.0.0.1:8080",
+        version="1.4.0", local_url="http://127.0.0.1:8080",
         lan_url="http://127.0.0.1:8080", data_dir=tmp_path, generated={},
         env_path=tmp_path / ".env", password_from_env=True)
 
@@ -195,13 +212,33 @@ def test_banner_hides_existing_password_and_warns_without_lan_ip(tmp_path):
 
 def test_banner_for_a_local_only_server_says_so_and_shows_no_qr(tmp_path):
     banner = entry.startup_banner(
-        version="1.3.2", local_url="http://127.0.0.1:8080",
+        version="1.4.0", local_url="http://127.0.0.1:8080",
         lan_url="http://127.0.0.1:8080", data_dir=tmp_path, generated={},
         env_path=tmp_path / ".env", password_from_env=True, local_only=True)
 
     assert "未開放" in banner
-    assert "--host 0.0.0.0" in banner
+    assert "手機區網連線" in banner
     assert "█" not in banner and "▀" not in banner
+
+
+def test_banner_keeps_the_password_out_of_the_log_when_there_is_no_console(tmp_path):
+    banner = entry.startup_banner(
+        version="1.4.0", local_url="http://127.0.0.1:8080",
+        lan_url="http://127.0.0.1:8080", data_dir=tmp_path,
+        generated={"HUB_PASSWORD": "K7QF-3M9P-XR2D-8TZW"},
+        env_path=tmp_path / ".env", password_from_env=False,
+        local_only=True, show_password=False)
+
+    assert "K7QF-3M9P-XR2D-8TZW" not in banner
+    assert "登入密碼" in banner and ".env" in banner
+
+
+def test_resolve_host_prefers_the_explicit_flags_and_then_the_saved_switch():
+    assert entry.resolve_host("10.1.2.3", {}) == "10.1.2.3"
+    assert entry.resolve_host("", {"HUB_HOST": "0.0.0.0"}) == "0.0.0.0"
+    assert entry.resolve_host("", {"HUB_LAN_ENABLED": "1"}) == entry.LAN_HOST
+    assert entry.resolve_host("", {"HUB_LAN_ENABLED": "0"}) == entry.LOOPBACK_HOST
+    assert entry.resolve_host("", {}) == entry.LOOPBACK_HOST
 
 
 def test_resolve_port_precedence():

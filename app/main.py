@@ -28,7 +28,9 @@ BASE_DIR = Path(__file__).resolve().parent
 # Frozen (.exe) builds keep the front-end under sys._MEIPASS/app/static; both
 # layouts resolve through app/paths.py.
 STATIC_DIR = static_dir()
-VERSION = "1.3.2"
+VERSION = "1.4.0"
+
+_LOOPBACK_NAMES = ("127.0.0.1", "::1", "localhost")
 
 
 def _client_ip(request: Request) -> str:
@@ -44,6 +46,23 @@ def _wants_https(request: Request) -> bool:
     return proto.split(",")[0].strip().lower() == "https"
 
 
+def _is_loopback(request: Request) -> bool:
+    """Is this request coming from this very machine?
+
+    Deliberately ignores ``X-Forwarded-For``: the first-run password hint is
+    only shown to a browser on the desktop itself, and a header a LAN client
+    can forge must not be able to talk us into revealing the password. Set
+    ``HUB_TRUST_PROXY=1`` if a reverse proxy sits in front (then the hint is
+    simply not offered, which is the safe direction for an online deployment).
+    """
+    if (os.getenv("HUB_TRUST_PROXY") or "").strip().lower() in ("1", "true", "yes"):
+        return False
+    host = (request.client.host if request.client else "") or ""
+    if host.startswith("::ffff:"):
+        host = host[7:]
+    return host in _LOOPBACK_NAMES
+
+
 def _session_cookie_secure(settings: Settings, request: Request) -> bool:
     """Decide ``Secure`` per request so LAN ``http://`` logins are not dropped.
 
@@ -55,7 +74,16 @@ def _session_cookie_secure(settings: Settings, request: Request) -> bool:
     return bool(settings.cookie_secure_effective or _wants_https(request))
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, desktop=None,
+               initial_password: str = "") -> FastAPI:
+    """Build the ASGI app.
+
+    ``desktop`` is the ``app.desktop.DesktopController`` of a double-clicked
+    MuseHub.exe; when it is given, the LAN switch endpoints are registered and
+    ``/api/me`` tells the front-end to show 設定 → 手機區網連線. ``initial_password``
+    is the random password the desktop entry generated on first start, and is
+    only ever echoed back to a loopback browser.
+    """
     settings = settings or Settings.from_env()
     db = Database(settings.db_path)
     if not settings.upload_dir:
@@ -187,8 +215,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/login", include_in_schema=False)
     async def login_state(request: Request):
+        # With no console there is nowhere else to show the password the exe
+        # generated, so the login page of a loopback browser shows it — but
+        # only while it is still the untouched, auto-generated one. A phone on
+        # the LAN (or a changed password) never gets it.
+        hint = ""
+        if (initial_password and security.password_source != "database"
+                and _is_loopback(request)):
+            hint = initial_password
         return {"authenticated": is_authed(request), "user_name": settings.user_name,
-                "version": VERSION}
+                "version": VERSION, "desktop": desktop is not None,
+                "initial_password": hint}
 
     @app.post("/api/login")
     async def login(body: LoginIn, request: Request, response: Response):
@@ -216,6 +253,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not is_authed(request):
             raise HTTPException(status_code=401, detail="需要登入")
         return {"authenticated": True, "user_name": settings.user_name, "version": VERSION,
+                "desktop": desktop is not None,
                 "kinds": [{"value": k, "label": v[0]} for k, v in KINDS.items()],
                 "bot_kinds": list(BOT_KINDS),
                 "password_source": security.password_source,
@@ -567,6 +605,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache",
                                           "X-Accel-Buffering": "no"})
+
+    # -- desktop-only routes (no-op for the Docker image) ------------------
+    # Registered before the SPA catch-all below, which would otherwise answer
+    # /api/desktop/* with 404.
+    if desktop is not None:
+        from .desktop_api import register_desktop_routes
+
+        register_desktop_routes(app, desktop)
+        app.state.desktop = desktop
 
     # -- static / PWA ------------------------------------------------------
     @app.get("/manifest.webmanifest", include_in_schema=False)

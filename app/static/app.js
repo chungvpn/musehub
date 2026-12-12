@@ -26,6 +26,8 @@
     modalCleanup: null,
     pending: [],            // attachments waiting to be sent
     maxUploadBytes: 25 * 1024 * 1024,
+    desktop: false,         // Windows exe: settings shows the LAN switch
+    lan: null,              // last /api/desktop/lan answer
   };
 
   const KIND_LABEL = { muse: 'Muse', openai: 'OpenAI 相容', gemini: 'Gemini', demo: '測試' };
@@ -100,10 +102,29 @@
   }
 
   /* ---------------- login ---------------- */
+  async function loadLoginHint() {
+    const box = $('#login-hint');
+    const value = $('#login-hint-value');
+    if (!box || !value) return;
+    try {
+      const res = await fetch('/api/login', { credentials: 'same-origin', cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.initial_password) {
+        value.textContent = data.initial_password;
+        box.classList.remove('hidden');
+      } else {
+        value.textContent = '';
+        box.classList.add('hidden');
+      }
+    } catch (_) { /* offline or no hint: leave the login form as it is */ }
+  }
+
   function showLogin() {
     $('#app').classList.add('hidden');
     $('#settings-screen').classList.add('hidden');
     $('#login-screen').classList.remove('hidden');
+    loadLoginHint();
     setTimeout(() => $('#login-password').focus(), 50);
   }
 
@@ -142,7 +163,9 @@
 
   async function enterApp() {
     if (state.me && state.me.max_upload_bytes) state.maxUploadBytes = state.me.max_upload_bytes;
+    state.desktop = !!(state.me && state.me.desktop);
     $('#login-screen').classList.add('hidden');
+    $('#login-hint').classList.add('hidden');
     $('#app').classList.remove('hidden');
     await refreshBots();
     await refreshRooms();
@@ -877,6 +900,9 @@
     const err = $('#pw-error'); if (err) err.textContent = '';
     const ok = $('#pw-success'); if (ok) ok.classList.add('hidden');
     renderPasswordMeta();
+    const lanSection = $('#lan-section');
+    if (lanSection) lanSection.hidden = !state.desktop;
+    if (state.desktop) loadLan();
   }
 
   function renderPasswordMeta() {
@@ -894,6 +920,100 @@
   function closeSettings() {
     state.settingsOpen = false;
     $('#settings-screen').classList.add('hidden');
+  }
+
+  /* ---------------- 手機區網連線（只有桌面版） ---------------- */
+  function lanUi() {
+    return {
+      section: $('#lan-section'), toggle: $('#lan-toggle'), body: $('#lan-body'),
+      url: $('#lan-url'), img: $('#lan-qr-img'), status: $('#lan-status'),
+      error: $('#lan-error'), copy: $('#lan-copy'),
+    };
+  }
+
+  async function loadLan() {
+    const ui = lanUi();
+    if (!ui.section) return;
+    try {
+      applyLanState(await api('/api/desktop/lan', { silent: true, sessionExpiry: false }));
+    } catch (err) {
+      if (err && err.status === 404) { state.desktop = false; ui.section.hidden = true; return; }
+      if (!state.lan) ui.status.textContent = '無法取得區網狀態，請重新開啟設定。';
+    }
+  }
+
+  function applyLanState(st) {
+    const ui = lanUi();
+    if (!ui.section || !st) return;
+    state.lan = st;
+    ui.section.hidden = false;
+    const enabled = !!st.lan_enabled;
+    ui.toggle.checked = enabled;
+    ui.toggle.disabled = !!st.switching;
+    ui.error.textContent = st.error || '';
+    if (enabled && st.lan_url) {
+      ui.body.classList.remove('hidden');
+      ui.url.textContent = st.lan_url;
+      setLanQr(st.lan_url);
+    } else {
+      ui.body.classList.add('hidden');
+    }
+    if (st.switching) {
+      ui.status.textContent = '切換中…（正在重新綁定位址，視窗不會關，連線會自己接回來）';
+    } else if (enabled) {
+      ui.status.textContent = st.lan_url
+        ? `已開放：目前聽 ${st.host}:${st.port}，手機請用上面的網址。`
+        : `已開放，但沒有偵測到區網 IP（請確認這台電腦有連 Wi-Fi 或網路線）。`;
+    } else {
+      ui.status.textContent = `目前只聽本機（${st.local_url}），手機連不進來。`;
+    }
+  }
+
+  function setLanQr(url) {
+    const img = $('#lan-qr-img');
+    if (!img || !url) return;
+    if (img.dataset.url === url && img.getAttribute('src')) return;
+    img.dataset.url = url;
+    // Regenerate on the server so the QR always matches the URL below it.
+    img.src = `/api/desktop/lan/qr.svg?u=${encodeURIComponent(url)}&v=${Date.now()}`;
+  }
+
+  async function waitForLan() {
+    // The listener really rebinds, so requests fail for a moment; poll until the
+    // new socket answers and the switch reports that it is done.
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      try {
+        const st = await api('/api/desktop/lan', { silent: true, sessionExpiry: false });
+        applyLanState(st);
+        if (st.switching) continue;
+        if (st.error) toast('區網切換失敗：' + st.error, 7000);
+        else if (st.lan_enabled) toast('已開放區網連線，手機可連 ' + (st.lan_url || '（找不到區網 IP）'), 5000);
+        else toast('已關閉區網連線，只留這台電腦。');
+        if (!state.sseOpen) connectSSE();
+        return;
+      } catch (_) { /* between the old and the new socket: try again */ }
+    }
+    toast('切換沒有回應，請關掉 MuseHub 再重新開啟。', 7000);
+  }
+
+  async function toggleLan(wanted) {
+    const ui = lanUi();
+    if (!ui.section) return;
+    ui.error.textContent = '';
+    ui.toggle.disabled = true;
+    ui.status.textContent = wanted ? '正在開放區網連線…' : '正在收回區網連線…';
+    try {
+      const st = await api('/api/desktop/lan', {
+        method: 'POST', body: { enabled: wanted }, silent: true, sessionExpiry: false,
+      });
+      applyLanState(st);
+      if (st && st.switching) await waitForLan();
+    } catch (err) {
+      ui.toggle.disabled = false;
+      ui.toggle.checked = !wanted;
+      ui.error.textContent = (err && err.message) || '切換失敗，請再試一次。';
+    }
   }
 
   function renderBots() {
@@ -1563,6 +1683,19 @@
   $('#btn-stop').addEventListener('click', async () => {
     if (!state.room) return;
     try { await api(`/api/rooms/${state.room.id}/stop`, { method: 'POST' }); toast('已送出停止'); } catch (_) {}
+  });
+  const lanToggle = $('#lan-toggle');
+  if (lanToggle) lanToggle.addEventListener('change', (ev) => toggleLan(!!ev.target.checked));
+  const lanCopy = $('#lan-copy');
+  if (lanCopy) lanCopy.addEventListener('click', async () => {
+    const url = state.lan && state.lan.lan_url;
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast('已複製網址');
+    } catch (_) {
+      toast(url, 7000);  // clipboard blocked: show it so it can be typed
+    }
   });
   $('#btn-discuss').addEventListener('click', async () => {
     const room = state.room;

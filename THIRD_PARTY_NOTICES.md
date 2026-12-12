@@ -34,3 +34,23 @@ No source file was copied verbatim; the protobuf descriptors are rebuilt in
 MuseHub is an independent personal tool and is not affiliated with Meta or
 muse.ai. Using it relies on a reverse-engineered, unversioned protocol, which
 the service's terms may not permit.
+
+## Desktop window and tray (Windows build only)
+
+`MuseHub.exe` embeds these packages to show its own window and tray icon:
+
+- **pywebview** — BSD 3-Clause, Copyright (c) 2014-2017 Roman Sirokov and
+  contributors. <https://github.com/r0x0r/pywebview>
+- **pythonnet** / **clr-loader** — MIT License. Used by pywebview to host the
+  Edge WebView2 control through the .NET Framework and to load it.
+- **Microsoft.Web.WebView2** assemblies redistributed inside pywebview's
+  `webview/lib` — Microsoft Corporation, distributed under the WebView2 SDK
+  license (<https://learn.microsoft.com/microsoft-edge/webview2/>). The
+  WebView2 *runtime* itself is installed with Windows / Edge and is not
+  bundled.
+- **pystray** — LGPL-3.0. Used unmodified, as a normal installed dependency
+  bundled into the single-file exe; its source is at
+  <https://github.com/moses-palmer/pystray>.
+- **Pillow** — HPND/PIL license. Used for the tray icon and the in-app QR PNG.
+- **qrcode** — BSD License. Draws the phone QR code locally (no outside
+  service is contacted).

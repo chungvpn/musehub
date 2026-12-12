@@ -12,3 +12,10 @@ playwright>=1.48,<2
 # 所以 Pillow 是必要相依）。Windows 桌面版啟動時用來讓手機掃碼。
 qrcode>=7.4
 pillow>=10
+
+# ── 只有 Windows 執行檔需要（Docker／原始碼執行不會匯入）─────────────────
+# pywebview：獨立視窗（Windows 走內建 Edge WebView2，透過 pythonnet）。
+# pystray：系統匣常駐，按 X 縮到右下角、從選單才真正結束。
+pywebview>=5.3,<7; sys_platform == "win32"
+pystray>=0.19,<0.20; sys_platform == "win32"
+pythonnet>=3.0; sys_platform == "win32"
