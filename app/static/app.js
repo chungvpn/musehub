@@ -183,14 +183,20 @@
     if (state.sse) state.sse.close();
     const es = new EventSource('/api/events');
     state.sse = es;
+    state.sseOpen = false;  // the new socket is still connecting
     es.onopen = () => {
+      if (state.sse !== es) return;  // an older socket answering late
       const reconnected = state.sseOpenedOnce;
       state.sseOpenedOnce = true;
       state.sseOpen = true;
       stopPolling();
       if (reconnected) { refreshRooms(); refreshCurrentMessages(); }
     };
-    es.onerror = () => { state.sseOpen = false; startPolling(); };
+    es.onerror = () => {
+      if (state.sse !== es) return;  // a socket we already replaced
+      state.sseOpen = false;
+      startPolling();
+    };
     const on = (name, fn) => es.addEventListener(name, (ev) => {
       let payload;
       try { payload = JSON.parse(ev.data); } catch (_) { return; }
@@ -224,6 +230,29 @@
       renderStopButton();
     });
     on('turn.done', () => { renderStopButton(); });
+  }
+
+  /* ---------------- 回到前景時把畫面補回來 ---------------- */
+  // 桌上版從系統匣／最小化恢復、iPhone 從背景或鎖螢幕切回時，瀏覽器可能已經把
+  // SSE 連線收掉（或它停在那裡不再送事件），畫面就會停在舊內容。切回前景時一律
+  // 檢查連線並重抓一次；visibilitychange／pageshow／focus 常常一起來，所以併成一次。
+  const FOREGROUND_SYNC_MS = 1500;
+  let lastForegroundSync = 0;
+
+  function sseHealthy() {
+    return !!state.sseOpen && !!state.sse && state.sse.readyState !== 2;
+  }
+
+  async function syncForeground() {
+    if (!state.me || document.visibilityState !== 'visible') return;
+    const now = Date.now();
+    if (now - lastForegroundSync < FOREGROUND_SYNC_MS) return;
+    lastForegroundSync = now;
+    if (!sseHealthy()) connectSSE();
+    await refreshRooms();
+    await refreshBots();
+    if (state.room) await refreshCurrentMessages();
+    renderStopButton();
   }
 
   function startPolling() {
@@ -1025,7 +1054,15 @@
         if (st.error) toast('區網切換失敗：' + st.error, 7000);
         else if (st.lan_enabled) toast('已開放區網連線，手機可連 ' + (st.lan_url || '（找不到區網 IP）'), 5000);
         else toast('已關閉區網連線，只留這台電腦。');
-        if (!state.sseOpen) connectSSE();
+        // The listener was torn down and bound again while this window kept
+        // running, so the old EventSource is pointing at a socket that no
+        // longer exists — even when it still looks open. Rebuild it
+        // unconditionally and re-pull whatever arrived meanwhile.
+        connectSSE();
+        await refreshRooms();
+        await refreshBots();
+        if (state.room) await refreshCurrentMessages();
+        renderStopButton();
         return;
       } catch (_) { /* between the old and the new socket: try again */ }
     }
@@ -1726,6 +1763,12 @@
     if (!state.room) return;
     try { await api(`/api/rooms/${state.room.id}/stop`, { method: 'POST' }); toast('已送出停止'); } catch (_) {}
   });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') syncForeground();
+  });
+  window.addEventListener('pageshow', () => syncForeground());
+  window.addEventListener('focus', () => syncForeground());
+
   const lanToggle = $('#lan-toggle');
   if (lanToggle) lanToggle.addEventListener('change', (ev) => toggleLan(!!ev.target.checked));
   const lanCopy = $('#lan-copy');
