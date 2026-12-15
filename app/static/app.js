@@ -233,7 +233,10 @@
     on('schedules.changed', ({ room_id }) => {
       if (!state.room || state.room.id !== room_id) return;
       refreshScheduleBadge();
-      // 清單開著才重畫；正在編輯表單時不動它。
+      // 清單「開著」才重畫；正在編輯表單時不動它。
+      // 注意：關掉的彈窗只是被 hidden 蓋住，DOM 還留在 #modal 裡（closeModal 會清掉，
+      // 但這裡仍要自己判斷可見性，否則排程一被觸發就會把彈窗彈回使用者面前）。
+      if (!modalIsOpen()) return;
       if ($('#modal .sched-list')) renderSchedulesModal();
     });
   }
@@ -2082,8 +2085,15 @@
     wrap.appendChild(node);
     $('#modal-backdrop').classList.remove('hidden');
   }
+  function modalIsOpen() {
+    const backdrop = $('#modal-backdrop');
+    return !!backdrop && !backdrop.classList.contains('hidden');
+  }
   function closeModal() {
     $('#modal-backdrop').classList.add('hidden');
+    // 關掉就把內容清空：留在 DOM 裡的舊節點會讓「彈窗還開著嗎」的判斷誤觸發
+    // （例如 schedules.changed 看到殘留的 .sched-list 又把清單彈出來）。
+    $('#modal').textContent = '';
     const cleanup = state.modalCleanup;
     state.modalCleanup = null;
     if (cleanup) { try { cleanup(); } catch (_) {} }

@@ -181,3 +181,43 @@ def test_the_execution_day_selector_fits_a_phone():
     assert ".sched-daymode-chip {" in css
     assert ".sched-daymode-chip.on {" in css
     assert "flex-wrap: wrap" in css.split(".sched-daymode {")[1].split("}")[0]
+
+
+# --------------------------------------------------------------------------- #
+# v1.4.7：背景的排程變化不可以自己把彈窗彈出來
+# --------------------------------------------------------------------------- #
+def test_a_background_schedule_change_never_reopens_the_modal():
+    """排程每跑一次伺服器就送 schedules.changed；彈窗關著時不能因此跳出來。
+
+    舊版只看 `$('#modal .sched-list')`，而 closeModal() 沒清掉節點，
+    所以清單一關掉就永遠「存在」，排程一觸發就把清單彈回使用者面前。
+    """
+    js = _js()
+    handler = js[js.index("on('schedules.changed'"):]
+    handler = handler[:handler.index("});")]
+    # 先問彈窗到底開著沒，而不是問 DOM 裡有沒有舊節點。
+    assert "if (!modalIsOpen()) return;" in handler
+    assert handler.index("modalIsOpen()") < handler.index(".sched-list")
+    assert "function modalIsOpen()" in js
+    assert "!backdrop.classList.contains('hidden')" in js
+
+
+def test_closing_the_modal_wipes_its_content():
+    js = _js()
+    body = js[js.index("function closeModal()"):]
+    body = body[:body.index("\n  }")]
+    assert "$('#modal').textContent = '';" in body
+    # 先關再清，才不會有一瞬間的空彈窗。
+    assert body.index("classList.add('hidden')") < body.index("textContent = ''")
+
+
+def test_the_modal_content_is_discarded_only_where_it_is_rebuilt():
+    """closeModal 清空內容是安全的：openModal 本來就先清，每個彈窗都自己重建內容。"""
+    js = _js()
+    open_body = js[js.index("function openModal(node)"):][:200]
+    assert "wrap.textContent = '';" in open_body
+    # 沒有任何地方在 closeModal 之後還去讀 #modal 裡面的節點（除了可見性判斷）。
+    leftovers = [ln.strip() for ln in js.splitlines()
+                 if "$('#modal " in ln and "modalIsOpen" not in ln]
+    for line in leftovers:
+        assert line.startswith("if (") and ".sched-list" in line, line

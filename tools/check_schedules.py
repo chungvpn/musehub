@@ -1,4 +1,4 @@
-"""Manual check for v1.4.6: 定時討論 (scheduled discussions) in a real browser.
+"""Manual check for v1.4.7: 定時討論 (scheduled discussions) in a real browser.
 
 Runs a real MuseHub server plus a real Chromium (Playwright) and walks the
 whole user-visible flow in a group room with two demo bots:
@@ -15,6 +15,8 @@ whole user-visible flow in a group room with two demo bots:
     自選星期（二、四）→「每週二、四 每 30 分鐘…」、全不選→一行短提示、每天→
     摘要回到沒有執行日；編輯時會把已存的執行日還原；
 7. 刪除 → 清單回到空。
+8. v1.4.7：清單關著時，從 API 製造 schedules.changed（等於排程觸發）→
+   彈窗必須保持關閉、DOM 裡不能留 .sched-list；清單開著時則要即時重畫。
 
     PLAYWRIGHT_BROWSERS_PATH=... python3 tools/check_schedules.py
 
@@ -310,6 +312,47 @@ def run(viewport, label):
                 "#modal .sched-empty", has_text="還沒有排程").count() == 1):
             failures.append("刪除 did not remove the row")
         page.screenshot(path=str(SHOTS / f"{label}-7-deleted.png"))
+
+        # 7. v1.4.7：背景的排程變化不可以自己把彈窗彈出來（清單關著時）。
+        #    先確認清單開著時仍會即時重畫，再關掉彈窗，從 API 製造 schedules.changed。
+        bg1 = browser_api.call("POST", f"/api/rooms/{STATE[3]['id']}/schedules", {
+            "prompt": "@all 背景觸發", "name": "背景一", "schedule_type": "daily",
+            "time_hhmm": "08:00"})["schedule"]
+        if not wait_until(page, lambda: page.locator("#modal .sched-row").count() == 1):
+            failures.append("an open list stopped refreshing on schedules.changed")
+        page.click("#modal .form-actions .btn.ghost")  # 關閉
+        if not wait_until(page, lambda: page.locator(
+                "#modal-backdrop:not(.hidden)").count() == 0):
+            failures.append("關閉 did not hide the modal")
+        if page.locator("#modal .sched-list").count():
+            failures.append("closing the modal left its content in the DOM")
+        # 排程觸發（或任何人改了排程）都會送這個事件，彈窗必須繼續關著。
+        bg2 = browser_api.call("POST", f"/api/rooms/{STATE[3]['id']}/schedules", {
+            "prompt": "@all 背景觸發二", "name": "背景二", "schedule_type": "daily",
+            "time_hhmm": "08:30"})["schedule"]
+        page.wait_for_timeout(1500)
+        if page.locator("#modal-backdrop:not(.hidden)").count() != 0:
+            failures.append("schedules.changed popped the modal open again")
+        if page.locator("#modal .sched-list").count():
+            failures.append("schedules.changed put the list back into the DOM")
+        shot(page, f"{label}-8-no-popup")
+        # 再打開一次：兩列都在，⏰ 小圓點也亮著（背景事件沒把功能弄壞）
+        # 舊版會在這裡卡住（彈窗已被背景事件彈開、蓋住 ⏰），所以包起來記成失敗就好。
+        try:
+            page.click("#btn-schedule", timeout=5000)
+        except Exception:
+            failures.append("⏰ can't be clicked: a modal was popped open in the background")
+            ctx.close()
+            return failures
+        page.wait_for_selector("#modal .sched-list", timeout=5000)
+        if not wait_until(page, lambda: page.locator("#modal .sched-row").count() == 2):
+            failures.append("the list does not show the two background schedules")
+        if page.locator("#btn-schedule.has-schedules").count() != 1:
+            failures.append("the ⏰ badge did not light up in the background")
+        shot(page, f"{label}-9-after-background")
+        for extra in (bg1, bg2):
+            browser_api.call("DELETE", f"/api/schedules/{extra['id']}")
+        page.click("#modal .form-actions .btn.ghost")
     finally:
         ctx.close()
     return failures
