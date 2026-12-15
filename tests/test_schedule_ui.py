@@ -159,8 +159,9 @@ def test_the_execution_day_selector_only_shows_for_intervals():
     block = _block()
     assert "intDayField.classList.toggle('hidden', t !== 'interval');" in block
     assert "intDayWrap.classList.toggle('hidden', intDayMode !== 'custom');" in block
-    # 新排程預設「每天」，只有編輯舊資料才依 weekdays 還原。
+    # 新排程預設「每天」，只有原本就是間隔模式的舊資料才依 weekdays 還原。
     assert "let intDayMode = 'all';" in block
+    assert "(s.schedule_type || 'daily') === 'interval' && initialDays.length" in block
     assert "initialDays.join(',') === '1,2,3,4,5' ? 'workdays' : 'custom'" in block
 
 

@@ -1909,7 +1909,8 @@
     const intDayBoxes = [];
     const initialDays = (s.weekdays || []).slice().sort((a, b) => a - b);
     let intDayMode = 'all';
-    if (!isNew && initialDays.length) {
+    // 只有原本就是間隔模式的排程才把舊的執行日還原；從每週／每天切過來時先當「每天」。
+    if (!isNew && (s.schedule_type || 'daily') === 'interval' && initialDays.length) {
       intDayMode = initialDays.join(',') === '1,2,3,4,5' ? 'workdays' : 'custom';
     }
     [['all', '每天'], ['workdays', '上班日（週一到週五）'], ['custom', '自選星期']]
