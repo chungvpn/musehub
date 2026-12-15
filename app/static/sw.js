@@ -1,9 +1,9 @@
 /* MuseHub service worker: app shell offline, API always live. */
-const CACHE = 'musehub-v15';
+const CACHE = 'musehub-v16';
 const SHELL = [
   '/',
-  '/static/app.js?v=1.4.5',
-  '/static/styles.css?v=1.4.5',
+  '/static/app.js?v=1.4.6',
+  '/static/styles.css?v=1.4.6',
   '/manifest.webmanifest',
   '/static/icons/icon-192.png',
   '/static/icons/apple-touch-icon.png'

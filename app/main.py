@@ -31,7 +31,7 @@ BASE_DIR = Path(__file__).resolve().parent
 # Frozen (.exe) builds keep the front-end under sys._MEIPASS/app/static; both
 # layouts resolve through app/paths.py.
 STATIC_DIR = static_dir()
-VERSION = "1.4.5"
+VERSION = "1.4.6"
 
 
 def _client_ip(request: Request) -> str:

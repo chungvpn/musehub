@@ -1,4 +1,4 @@
-"""Manual check for v1.4.5: 定時討論 (scheduled discussions) in a real browser.
+"""Manual check for v1.4.6: 定時討論 (scheduled discussions) in a real browser.
 
 Runs a real MuseHub server plus a real Chromium (Playwright) and walks the
 whole user-visible flow in a group room with two demo bots:
@@ -11,6 +11,9 @@ whole user-visible flow in a group room with two demo bots:
 5. 暫停再啟用 → 徽章、⏰ 小圓點跟著變；
 6. 編輯成「每隔 30 分鐘」＋時段 09:00–13:30 → 摘要變成
    「每 30 分鐘（09:00–13:30・2027/1/5–2027/1/9）」；
+6b. 同一張表裡的「執行日」：上班日（週一到週五）→「週一到週五 每 30 分鐘…」、
+    自選星期（二、四）→「每週二、四 每 30 分鐘…」、全不選→一行短提示、每天→
+    摘要回到沒有執行日；編輯時會把已存的執行日還原；
 7. 刪除 → 清單回到空。
 
     PLAYWRIGHT_BROWSERS_PATH=... python3 tools/check_schedules.py
@@ -85,6 +88,18 @@ def shot(page, name):
     path = SHOTS / f"{name}.png"
     page.screenshot(path=str(path), full_page=False)
     log(f"screenshot {path}")
+
+
+def chip_on(page, mode):
+    """「執行日」三顆膠囊裡，這一顆是不是選中的那一顆。"""
+    node = page.locator(f'#modal .sched-daymode button[data-mode="{mode}"]')
+    if node.count() != 1:
+        return False
+    return "on" in (node.get_attribute("class") or "").split()
+
+
+def pick_day_chip(page, mode):
+    page.click(f'#modal .sched-daymode button[data-mode="{mode}"]')
 
 
 def open_window(browser, base, viewport):
@@ -205,6 +220,68 @@ def run(viewport, label):
                 "#modal .sched-title", has_text="21:30–04:00").count() == 1):
             failures.append("an overnight window did not stick")
         shot(page, f"{label}-6b-overnight")
+
+        # 5b-2. 執行日：上班日（週一到週五）→ 週末不跑
+        page.click("#modal .sched-acts .btn:nth-child(3)")
+        page.wait_for_selector("#modal .sched-type", timeout=5000)
+        if not page.locator("#modal .sched-daymode button").count() == 3:
+            failures.append("the 執行日 chips are missing from the interval form")
+        if not chip_on(page, "all"):
+            failures.append("a plain interval schedule should start on 每天")
+        if page.locator("#modal .sched-int-days:not(.hidden)").count():
+            failures.append("the 一～日 boxes show before 自選星期 is picked")
+        page.fill("#modal .sched-win-start", "09:00")
+        page.fill("#modal .sched-win-end", "13:30")
+        pick_day_chip(page, "workdays")
+        shot(page, f"{label}-6d-workdays-form")
+        page.click("#modal .form-actions .btn.primary")
+        wanted = "週一到週五 每 30 分鐘（09:00–13:30・2027/1/5–2027/1/9）"
+        if not wait_until(page, lambda: page.locator(
+                "#modal .sched-title", has_text=wanted).count() == 1):
+            failures.append(f"上班日 did not read {wanted}")
+        log(f"[{label}] 清單：{page.locator('#modal .sched-title').inner_text()}")
+        shot(page, f"{label}-6e-workdays")
+
+        # 5b-3. 編輯時還原執行日；自選星期（二、四）要能挑，空的不給存
+        page.click("#modal .sched-acts .btn:nth-child(3)")
+        page.wait_for_selector("#modal .sched-type", timeout=5000)
+        if not chip_on(page, "workdays"):
+            failures.append("editing did not bring back the saved 上班日")
+        pick_day_chip(page, "custom")
+        if page.locator("#modal .sched-int-days:not(.hidden)").count() != 1:
+            failures.append("自選星期 did not reveal the 一～日 boxes")
+        for day in ("1", "3", "5"):
+            page.uncheck(f'#modal .sched-int-days input[value="{day}"]')
+        shot(page, f"{label}-6f-custom-form")
+        # 全部取消 → 一行短提示，不存
+        page.uncheck('#modal .sched-int-days input[value="2"]')
+        page.uncheck('#modal .sched-int-days input[value="4"]')
+        page.click("#modal .form-actions .btn.primary")
+        if not wait_until(page, lambda: page.locator(
+                "#toast", has_text="請選至少一天").count() == 1):
+            failures.append("picking 自選星期 with no day was not refused")
+        page.check('#modal .sched-int-days input[value="2"]')
+        page.check('#modal .sched-int-days input[value="4"]')
+        page.click("#modal .form-actions .btn.primary")
+        wanted = "每週二、四 每 30 分鐘（09:00–13:30・2027/1/5–2027/1/9）"
+        if not wait_until(page, lambda: page.locator(
+                "#modal .sched-title", has_text=wanted).count() == 1):
+            failures.append(f"自選星期二、四 did not read {wanted}")
+        log(f"[{label}] 清單：{page.locator('#modal .sched-title').inner_text()}")
+        shot(page, f"{label}-6g-custom")
+
+        # 5b-4. 改回每天：摘要不再帶執行日
+        page.click("#modal .sched-acts .btn:nth-child(3)")
+        page.wait_for_selector("#modal .sched-type", timeout=5000)
+        if not chip_on(page, "custom"):
+            failures.append("editing did not bring back the saved 自選星期")
+        pick_day_chip(page, "all")
+        page.click("#modal .form-actions .btn.primary")
+        wanted = "每 30 分鐘（09:00–13:30・2027/1/5–2027/1/9）"
+        if not wait_until(page, lambda: page.locator(
+                "#modal .sched-title", has_text=wanted).count() == 1):
+            failures.append("going back to 每天 did not drop the execution days")
+        shot(page, f"{label}-6h-everyday")
 
         # 5c. 過了結束日期的排程：清單上以「已結束」呈現，不再有下次時間
         browser_api = STATE[2]

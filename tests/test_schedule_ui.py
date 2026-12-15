@@ -138,3 +138,45 @@ def test_the_window_section_keeps_its_shape_on_both_widths():
     assert ".sched-window-row { display: grid; grid-template-columns: 1fr 1fr;" in css
     assert ".sched-window-row input { padding: 9px 10px" in css
     assert "@media (max-width: 380px)" in css
+
+
+# --------------------------------------------------------------------------- #
+# v1.4.6：間隔模式的執行日（每天／上班日／自選星期）
+# --------------------------------------------------------------------------- #
+def test_the_interval_form_offers_an_execution_day_selector():
+    block = _block()
+    assert "執行日" in block
+    for label in ("每天", "上班日（週一到週五）", "自選星期"):
+        assert f"'{label}'" in block, label
+    assert "sched-daymode" in block and "sched-daymode-chip" in block
+    # 一～日複選，跟「每週指定日」用同一套樣式。
+    assert "sched-weekdays sched-int-days" in block
+    assert "intDayBoxes" in block
+    assert "上班日＝週一到週五" in block
+
+
+def test_the_execution_day_selector_only_shows_for_intervals():
+    block = _block()
+    assert "intDayField.classList.toggle('hidden', t !== 'interval');" in block
+    assert "intDayWrap.classList.toggle('hidden', intDayMode !== 'custom');" in block
+    # 新排程預設「每天」，只有編輯舊資料才依 weekdays 還原。
+    assert "let intDayMode = 'all';" in block
+    assert "initialDays.join(',') === '1,2,3,4,5' ? 'workdays' : 'custom'" in block
+
+
+def test_the_form_sends_the_execution_days_and_nothing_stale():
+    block = _block()
+    assert "function intervalWeekdays()" in block
+    assert "if (intDayMode === 'workdays') return [1, 2, 3, 4, 5];" in block
+    assert "if (intDayMode === 'all') return [];" in block
+    assert "weekdays: type === 'weekly'" in block
+    assert ": (type === 'interval' ? intervalWeekdays() : [])," in block
+    assert "intDayMode === 'custom'" in block
+
+
+def test_the_execution_day_selector_fits_a_phone():
+    css = _css()
+    assert ".sched-daymode {" in css
+    assert ".sched-daymode-chip {" in css
+    assert ".sched-daymode-chip.on {" in css
+    assert "flex-wrap: wrap" in css.split(".sched-daymode {")[1].split("}")[0]

@@ -28,6 +28,7 @@ from app.providers import ProviderRegistry
 from app.providers.base import ProviderError
 from app.scheduler import (DEFAULT_TIMEZONE, ScheduleError, Scheduler, build_schedule_fields,
                            compute_next_run, describe_schedule, is_expired, normalise_weekdays,
+                           slot_is_allowed,
                            parse_hhmm, parse_iso, short_error, to_iso)
 from app.security import Security
 
@@ -987,3 +988,227 @@ async def test_a_future_start_date_is_not_pulled_forward(harness):
     assert await harness.scheduler.tick() == [schedule["id"]]
     row = harness.db.get_schedule(schedule["id"])
     assert parse_iso(row["next_run_at"]).astimezone(SHANGHAI).date().isoformat() >= future
+
+
+# --------------------------------------------------------------------------- #
+# v1.4.6：間隔模式的執行日（每天／上班日／自選星期）
+# --------------------------------------------------------------------------- #
+WORKDAYS = [1, 2, 3, 4, 5]
+MARKET = dict(window_start_hhmm="09:00", window_end_hhmm="13:30")
+
+
+def test_an_interval_on_workdays_jumps_over_the_weekend():
+    # 2026-12-18 是週五；09:00–13:30 每 60 分鐘，13:10 的下一步放不下 → 週一 09:00。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            weekdays=WORKDAYS, after=at_local("2026-12-18 13:10"),
+                            **MARKET) == at_local("2026-12-21 09:00")
+    # 時段內照間隔走，週五不會提前收工。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            weekdays=WORKDAYS, after=at_local("2026-12-18 09:40"),
+                            **MARKET) == at_local("2026-12-18 10:00")
+    # 週末兩天整個不算：週六／週日醒來，下一次都是週一 09:00。
+    for day in ("2026-12-19", "2026-12-20"):
+        for hhmm in ("08:00", "10:00", "13:20", "23:00"):
+            assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                                    weekdays=WORKDAYS, after=at_local(f"{day} {hhmm}"),
+                                    **MARKET) == at_local("2026-12-21 09:00")
+    # 每天早上第一個仍然是 09:00（週一到週五都一樣）。
+    for day in ("2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18"):
+        assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                                weekdays=WORKDAYS, after=at_local(f"{day} 07:30"),
+                                **MARKET) == at_local(f"{day} 09:00")
+
+
+def test_an_interval_on_custom_days_only_uses_those_days():
+    # 2026-12-15 週二；只選一、三、五 → 週三 09:30。
+    assert compute_next_run(schedule_type="interval", interval_minutes=30,
+                            weekdays=[1, 3, 5], after=at_local("2026-12-15 09:00")) == \
+        at_local("2026-12-16 09:30")
+    # 週五深夜跨過午夜 → 跳過週六日，下週一 00:15。
+    assert compute_next_run(schedule_type="interval", interval_minutes=30,
+                            weekdays=[1, 3, 5], after=at_local("2026-12-18 23:45")) == \
+        at_local("2026-12-21 00:15")
+    # 只選週末：週五 → 週六。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            weekdays=[6, 7], after=at_local("2026-12-18 22:00")) == \
+        at_local("2026-12-19 23:00")
+
+
+def test_an_interval_without_a_window_keeps_its_clock_on_execution_days():
+    # 沒有時段時「每隔 N 分鐘」從現在起算；週六 10:00 + 60 分鐘落在週六 → 推到週一 11:00。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            weekdays=WORKDAYS, after=at_local("2026-12-19 10:00")) == \
+        at_local("2026-12-21 11:00")
+    # 週五 23:30 + 60 = 週六 00:30 → 週一 00:30。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            weekdays=WORKDAYS, after=at_local("2026-12-18 23:30")) == \
+        at_local("2026-12-21 00:30")
+
+
+def test_an_overnight_interval_belongs_to_the_day_it_opened():
+    night = dict(window_start_hhmm="21:30", window_end_hhmm="04:00")
+    # 週五晚上開的場次跑到週六凌晨。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            weekdays=WORKDAYS, after=at_local("2026-12-18 21:00"),
+                            **night) == at_local("2026-12-18 21:30")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            weekdays=WORKDAYS, after=at_local("2026-12-18 23:10"),
+                            **night) == at_local("2026-12-18 23:30")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            weekdays=WORKDAYS, after=at_local("2026-12-19 02:00"),
+                            **night) == at_local("2026-12-19 02:30")
+    # 週六凌晨的場次結束後，下一次是週一 21:30；週六、週日晚上不開場。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            weekdays=WORKDAYS, after=at_local("2026-12-19 03:40"),
+                            **night) == at_local("2026-12-21 21:30")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            weekdays=WORKDAYS, after=at_local("2026-12-19 21:00"),
+                            **night) == at_local("2026-12-21 21:30")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            weekdays=WORKDAYS, after=at_local("2026-12-20 22:00"),
+                            **night) == at_local("2026-12-21 21:30")
+
+
+def test_an_interval_without_weekdays_is_still_every_day():
+    # 1.4.5 的資料（weekdays 空）行為完全不變：週五收工接週六。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            after=at_local("2026-12-18 13:10"), **MARKET) == \
+        at_local("2026-12-19 09:00")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60,
+                            weekdays=[], after=at_local("2026-12-18 13:10"), **MARKET) == \
+        at_local("2026-12-19 09:00")
+    # 每天＋時段、沒有執行日限制時，「執行日」不會被舊資料誤套。
+    assert compute_next_run(schedule_type="daily", time_hhmm="09:00", weekdays=WORKDAYS,
+                            after=at_local("2026-12-19 10:00")) == at_local("2026-12-20 09:00")
+
+
+def test_slot_is_allowed_cares_about_the_execution_day():
+    workdays = {"schedule_type": "interval", "weekdays": WORKDAYS,
+                "window_start_hhmm": "09:00", "window_end_hhmm": "13:30",
+                "timezone": "Asia/Shanghai"}
+    assert slot_is_allowed(workdays, at_local("2026-12-18 10:00")) is True   # 週五
+    assert slot_is_allowed(workdays, at_local("2026-12-19 10:00")) is False  # 週六
+    assert slot_is_allowed(workdays, at_local("2026-12-20 10:00")) is False  # 週日
+    # 跨夜：凌晨那一段看前一天開場的星期。
+    night = {"schedule_type": "interval", "weekdays": WORKDAYS,
+             "window_start_hhmm": "21:30", "window_end_hhmm": "04:00",
+             "timezone": "Asia/Shanghai"}
+    assert slot_is_allowed(night, at_local("2026-12-19 02:00")) is True      # 週五的場次
+    assert slot_is_allowed(night, at_local("2026-12-19 22:00")) is False     # 週六不開場
+    weekend = {**night, "weekdays": [6]}
+    assert slot_is_allowed(weekend, at_local("2026-12-19 02:00")) is False   # 週五的場次
+    assert slot_is_allowed(weekend, at_local("2026-12-20 02:00")) is True    # 週六的場次
+    # 每天（weekdays 空）與 wall-clock 模式不受影響。
+    assert slot_is_allowed({"schedule_type": "interval", "weekdays": [],
+                            "window_start_hhmm": "09:00", "window_end_hhmm": "13:30",
+                            "timezone": "Asia/Shanghai"},
+                           at_local("2026-12-19 10:00")) is True
+    assert slot_is_allowed({"schedule_type": "daily", "weekdays": WORKDAYS,
+                            "timezone": "Asia/Shanghai"},
+                           at_local("2026-12-19 10:00")) is True
+    assert slot_is_allowed(workdays, None) is False
+
+
+def test_the_summary_says_which_days_an_interval_runs():
+    assert describe_schedule({"schedule_type": "interval", "interval_minutes": 60,
+                              "weekdays": [1, 2, 3, 4, 5], **MARKET}) == \
+        "週一到週五 每 1 小時（09:00–13:30）"
+    assert describe_schedule({"schedule_type": "interval", "interval_minutes": 30,
+                              "weekdays": [1, 3, 5]}) == "每週一、三、五 每 30 分鐘"
+    assert describe_schedule({"schedule_type": "interval", "interval_minutes": 60,
+                              "weekdays": [], **MARKET}) == "每 1 小時（09:00–13:30）"
+    assert describe_schedule({"schedule_type": "interval", "interval_minutes": 60,
+                              "weekdays": [6, 7]}) == "每週六、日 每 1 小時"
+
+
+def test_interval_weekdays_are_validated_with_a_short_message():
+    assert normalise_weekdays([1, 2, 3, 4, 5]) == WORKDAYS
+    assert len("星期需為 1-7（週一為 1）") <= 45
+    for bad in ([0], [8], ["一"], [-1]):
+        with pytest.raises(ValueError) as exc:
+            compute_next_run(schedule_type="interval", interval_minutes=60, weekdays=bad,
+                             after=at_local("2026-12-15 09:00"))
+        assert str(exc.value) == "星期需為 1-7（週一為 1）"
+    # 空白＝每天，不算錯誤。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, weekdays=None,
+                            after=at_local("2026-12-15 09:00")) == at_local("2026-12-15 10:00")
+
+
+def test_create_an_interval_with_execution_days_round_trips(auth_client, room):
+    r = auth_client.post(f"/api/rooms/{room['id']}/schedules", json={
+        "prompt": "@all 盤中看一下", "name": "盤中", "schedule_type": "interval",
+        "interval_minutes": 60, "weekdays": [1, 2, 3, 4, 5],
+        "window_start_hhmm": "09:00", "window_end_hhmm": "13:30"})
+    assert r.status_code == 200, r.text
+    row = r.json()["schedule"]
+    assert row["weekdays"] == WORKDAYS
+    assert row["summary"] == "週一到週五 每 1 小時（09:00–13:30）"
+    # 下一次一定落在週一到週五，而且時段內。
+    local = parse_iso(row["next_run_at"]).astimezone(SHANGHAI)
+    assert local.isoweekday() <= 5
+    assert (local.hour, local.minute) <= (13, 30)
+
+    # 改成自選星期（二、四）。
+    patched = auth_client.patch(f"/api/schedules/{row['id']}", json={"weekdays": [2, 4]})
+    assert patched.status_code == 200, patched.text
+    changed = patched.json()["schedule"]
+    assert changed["weekdays"] == [2, 4]
+    assert changed["summary"] == "每週二、四 每 1 小時（09:00–13:30）"
+    assert parse_iso(changed["next_run_at"]).astimezone(SHANGHAI).isoweekday() in (2, 4)
+
+    # 清空＝每天，摘要回到沒有執行日。
+    cleared = auth_client.patch(f"/api/schedules/{row['id']}", json={"weekdays": []})
+    assert cleared.json()["schedule"]["weekdays"] == []
+    assert cleared.json()["schedule"]["summary"] == "每 1 小時（09:00–13:30）"
+
+
+@pytest.mark.parametrize("weekdays", [[0], [8], [1, 9], [-1]])
+def test_an_interval_with_a_bad_execution_day_is_one_short_400(auth_client, room, weekdays):
+    r = auth_client.post(f"/api/rooms/{room['id']}/schedules", json={
+        "prompt": "hi", "schedule_type": "interval", "interval_minutes": 30,
+        "weekdays": weekdays})
+    assert r.status_code == 400
+    assert r.json()["detail"] == "星期需為 1-7（週一為 1）"
+    assert len(r.json()["detail"]) <= 45
+
+
+def test_build_schedule_fields_keeps_interval_weekdays():
+    fields = build_schedule_fields({"prompt": "hi", "schedule_type": "interval",
+                                    "interval_minutes": 30, "weekdays": [5, 1, 5]})
+    assert fields["weekdays"] == [1, 5]
+    # 不帶 weekdays 的舊呼叫端仍然是每天。
+    assert build_schedule_fields({"prompt": "hi", "schedule_type": "interval"})["weekdays"] == []
+
+
+async def test_an_interval_scheduler_run_lands_on_an_execution_day(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    now_local = datetime.now(SHANGHAI)
+    start = (now_local - timedelta(minutes=1)).strftime("%H:%M")
+    end = (now_local + timedelta(hours=1)).strftime("%H:%M")
+    if start >= end:
+        pytest.skip("現在正好在跨夜邊界")
+    schedule = due_schedule(harness, room, minutes_ago=1, schedule_type="interval",
+                            interval_minutes=30, weekdays=[now_local.isoweekday()],
+                            window_start_hhmm=start, window_end_hhmm=end,
+                            prompt="@all 上班日盤中")
+    assert await harness.scheduler.tick() == [schedule["id"]]
+    nxt = parse_iso(harness.db.get_schedule(schedule["id"])["next_run_at"])
+    assert nxt > datetime.now(timezone.utc)
+    assert nxt.astimezone(SHANGHAI).isoweekday() == now_local.isoweekday()
+
+
+async def test_a_last_slot_on_a_day_that_is_not_an_execution_day_does_not_fire(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    today = datetime.now(SHANGHAI).date()
+    other_days = [d for d in range(1, 8) if d != today.isoweekday()][:2]
+    schedule = due_schedule(harness, room, minutes_ago=1, schedule_type="interval",
+                            interval_minutes=30, weekdays=other_days,
+                            end_date=today.isoformat(), prompt="@all 不該在今天跑")
+    assert await harness.scheduler.tick() == []
+    row = harness.db.get_schedule(schedule["id"])
+    assert row["enabled"] is False
+    assert row["next_run_at"] is None
+    assert row["last_status"] == "expired"
+    assert [m for m in harness.db.list_messages(room["id"]) if m["sender_type"] == "user"] == []

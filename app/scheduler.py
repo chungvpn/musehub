@@ -24,6 +24,16 @@ row behaving exactly as before. Past ``end_date`` there is no next slot at all:
 ``compute_next_run`` returns ``None`` and the scheduler puts the row to rest
 instead of firing forever.
 
+``interval`` rows may also carry ``weekdays`` (1 = 週一 … 7 = 週日, the same
+numbers ``weekly`` uses): 09:00–13:30 every 60 minutes on 上班日 only must go
+Friday 13:00 → Monday 09:00, never onto the weekend. Empty/absent ``weekdays``
+still means 每天 (every 1.4.5 row keeps its meaning). For an overnight window
+the **day the window opens** decides: Friday 21:30–Saturday 04:00 is Friday's
+session, Saturday 21:30 never opens. The wall-clock modes are untouched:
+``daily``/``weekdays`` only use ``weekdays`` as inert stored data, and
+``weekly`` already reads it, so the weekday filter is applied to ``interval``
+rows alone.
+
 Times are stored in UTC (``...Z``, like every other timestamp in the database)
 and computed in the schedule's own timezone with a fixed UTC offset. Fixed
 offsets on purpose: ``zoneinfo`` needs the ``tzdata`` package on Windows, which
@@ -236,6 +246,7 @@ def compute_next_run(*, schedule_type: str = "daily", time_hhmm: str = "09:00",
     if last_day and local.date() > last_day:
         return None
 
+    days = normalise_weekdays(weekdays)
     if schedule_type == "interval":
         try:
             minutes = int(interval_minutes)
@@ -243,10 +254,10 @@ def compute_next_run(*, schedule_type: str = "daily", time_hhmm: str = "09:00",
             raise ValueError(MSG_BAD_INTERVAL) from exc
         if not 1 <= minutes <= 1440:
             raise ValueError(MSG_BAD_INTERVAL)
-        return _next_interval_run(now, local, tz, minutes, window, first_day, last_day)
+        return _next_interval_run(now, local, tz, minutes, window, first_day, last_day,
+                                  days)
 
     hour, minute = parse_hhmm(time_hhmm)
-    days = normalise_weekdays(weekdays)
     if schedule_type == "weekly" and not days:
         raise ValueError(MSG_NO_WEEKDAY)
 
@@ -276,14 +287,28 @@ def compute_next_run(*, schedule_type: str = "daily", time_hhmm: str = "09:00",
 
 def _next_interval_run(now: datetime, local: datetime, tz: timezone, minutes: int,
                        window: tuple[int, int] | None, first_day: date | None,
-                       last_day: date | None) -> datetime | None:
-    """間隔模式：沒有時段就從現在起算；有時段就在每個時段內照間隔往前走。"""
+                       last_day: date | None, days: list[int] | None = None) -> datetime | None:
+    """間隔模式：沒有時段就從現在起算；有時段就在每個時段內照間隔往前走。
+
+    ``days`` 非空時只在那些星期跑（1＝週一）：週末整天跳過，下一個執行日照原來的
+    時刻／時段開始。跨夜時段以「時段開始的那一天」判斷（週五 21:30–週六 04:00 屬於
+    週五的場次）。
+    """
+    days = days or []
     if window is None:
         candidate = now + timedelta(minutes=minutes)
         candidate_local = candidate.astimezone(tz)
         if first_day and candidate_local.date() < first_day:
             candidate = datetime.combine(first_day, time(0, 0), tzinfo=tz)
             candidate = candidate.astimezone(timezone.utc)
+        if days:
+            # 沒有時段就沒有「時段開始」可以對齊：保留時刻，整天往後推到執行日。
+            shifted = candidate.astimezone(tz)
+            for _ in range(0, _DAY_SCAN_LIMIT + 7):
+                if shifted.isoweekday() in days:
+                    break
+                shifted += timedelta(days=1)
+            candidate = shifted.astimezone(timezone.utc)
         if last_day:
             closes = datetime.combine(last_day, time(23, 59, 59), tzinfo=tz)
             if candidate.astimezone(tz) > closes:
@@ -299,6 +324,8 @@ def _next_interval_run(now: datetime, local: datetime, tz: timezone, minutes: in
         candidate_day = day + timedelta(days=offset)
         if last_day and candidate_day > last_day:
             return None
+        if days and candidate_day.isoweekday() not in days:
+            continue  # 不是執行日：這一天的場次（含跨夜到隔天凌晨）整個不跑
         opens, closes = window_bounds(window, candidate_day, tz)
         if closes <= local:
             continue  # 這一段時段已經結束
@@ -364,6 +391,14 @@ def describe_schedule(schedule: dict) -> str:
             base = f"每 {minutes // 60} 小時"
         else:
             base = f"每 {minutes} 分鐘"
+        try:
+            days = normalise_weekdays(schedule.get("weekdays"))
+        except ValueError:
+            days = []
+        if days == [1, 2, 3, 4, 5]:
+            base = f"週一到週五 {base}"          # 上班日
+        elif days:
+            base = "每週" + "、".join(WEEKDAY_NAMES[d] for d in days) + f" {base}"
     else:
         hhmm = (schedule.get("time_hhmm") or "09:00").strip()
         if kind == "weekdays":
@@ -399,11 +434,12 @@ def is_expired(schedule: dict, *, now: datetime | None = None) -> bool:
 
 
 def slot_is_allowed(schedule: dict, moment: datetime | None) -> bool:
-    """Is ``moment`` itself inside the schedule's valid window and dates?
+    """Is ``moment`` itself inside the schedule's valid window, dates and days?
 
     Used when the timetable has no *next* slot left: the due one still gets to
     run only if it was a legitimate slot to begin with. A row whose end date is
-    long gone must go quiet without firing once more.
+    long gone must go quiet without firing once more — and a 上班日-only 間隔
+    row must not fire its last slot on a Saturday.
     """
     if moment is None:
         return False
@@ -413,6 +449,7 @@ def slot_is_allowed(schedule: dict, moment: datetime | None) -> bool:
                              schedule.get("window_end_hhmm"))
         first_day = parse_date(schedule.get("start_date"))
         last_day = parse_date(schedule.get("end_date"))
+        days = normalise_weekdays(schedule.get("weekdays"))
     except ValueError:
         return False
     local = moment.astimezone(tz)
@@ -421,7 +458,17 @@ def slot_is_allowed(schedule: dict, moment: datetime | None) -> bool:
         return False
     if last_day and day > last_day:
         return False
-    return window_contains(window, local.hour * 60 + local.minute)
+    if not window_contains(window, local.hour * 60 + local.minute):
+        return False
+    # 只有「每隔幾分鐘」用 weekdays 當執行日；daily／weekdays 的 weekdays 只是
+    # 舊資料（介面早期一律送週一到週五），不能突然讓它們只在上班日跑。
+    if days and (schedule.get("schedule_type") or "daily") == "interval":
+        session_day = day
+        if window is not None and window[0] > window[1] and \
+                local.hour * 60 + local.minute <= window[1]:
+            session_day = day - timedelta(days=1)  # 凌晨那一段屬於前一天開的場次
+        return session_day.isoweekday() in days
+    return True
 
 
 def build_schedule_fields(payload: dict, base: dict | None = None) -> dict:

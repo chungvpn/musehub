@@ -514,6 +514,20 @@ textarea.secret { min-height: 96px; font-family: ui-monospace, SFMono-Regular, M
   border-radius: 999px; padding: 5px 10px; font-size: 13px; background: var(--panel-2);
 }
 .sched-weekdays input { width: auto; }
+/* 執行日（每隔幾分鐘）：每天／上班日／自選星期 三選一，選自選才出現一～日。 */
+.sched-daymode { display: flex; gap: 6px; flex-wrap: wrap; }
+.sched-daymode-chip {
+  font: inherit; font-size: 13px; line-height: 1.2; padding: 6px 12px;
+  border-radius: 999px; border: 1px solid var(--line);
+  background: var(--panel-2); color: var(--text-dim); cursor: pointer;
+  white-space: nowrap;
+}
+.sched-daymode-chip.on {
+  color: var(--text); border-color: rgba(124, 108, 255, .65);
+  background: rgba(124, 108, 255, .16); font-weight: 600;
+}
+.sched-int-days { margin-top: 8px; }
+.sched-int-day .form-note { margin: 6px 0 0; }
 textarea.sched-prompt-input { min-height: 76px; line-height: 1.4; }
 .sched-window {
   border: 1px solid var(--line); border-radius: 14px; background: var(--panel-2);

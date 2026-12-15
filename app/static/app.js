@@ -1900,6 +1900,44 @@
     intervalField.appendChild(intervalInput);
     form.appendChild(intervalField);
 
+    // 執行日（只在「每隔幾分鐘」時出現）：每天／上班日（週一到週五）／自選星期。
+    // 舊資料 weekdays 是空的＝每天；週一到週五等同上班日，其餘當自選。
+    const intDayField = el('div', 'field sched-int-day');
+    intDayField.appendChild(el('span', '', '執行日'));
+    const intDayChips = el('div', 'sched-daymode');
+    const intDayWrap = el('div', 'sched-weekdays sched-int-days');
+    const intDayBoxes = [];
+    const initialDays = (s.weekdays || []).slice().sort((a, b) => a - b);
+    let intDayMode = 'all';
+    if (!isNew && initialDays.length) {
+      intDayMode = initialDays.join(',') === '1,2,3,4,5' ? 'workdays' : 'custom';
+    }
+    [['all', '每天'], ['workdays', '上班日（週一到週五）'], ['custom', '自選星期']]
+      .forEach(([value, label]) => {
+        const chip = el('button', 'sched-daymode-chip', label);
+        chip.type = 'button';
+        chip.dataset.mode = value;
+        chip.addEventListener('click', () => { intDayMode = value; syncDayMode(); });
+        intDayChips.appendChild(chip);
+      });
+    ['一', '二', '三', '四', '五', '六', '日'].forEach((label, i) => {
+      const day = i + 1;
+      const lab = el('label');
+      const cb = el('input');
+      cb.type = 'checkbox';
+      cb.value = String(day);
+      cb.checked = initialDays.length ? initialDays.includes(day) : true;
+      lab.appendChild(cb);
+      lab.appendChild(el('span', '', label));
+      intDayBoxes.push(cb);
+      intDayWrap.appendChild(lab);
+    });
+    intDayField.appendChild(intDayChips);
+    intDayField.appendChild(intDayWrap);
+    intDayField.appendChild(el('p', 'form-note',
+      '上班日＝週一到週五。例如「上班日 09:00–13:30 每 60 分鐘」，週六日不跑。'));
+    form.appendChild(intDayField);
+
     // 有效區間（選填）：限制這個排程只能在某些時段／日期內執行。
     const winBox = el('div', 'sched-window');
     winBox.appendChild(el('div', 'sched-window-head', '有效區間（選填，留空不限）'));
@@ -1958,9 +1996,24 @@
       timeField.classList.toggle('hidden', t === 'interval');
       weekField.classList.toggle('hidden', t !== 'weekly');
       intervalField.classList.toggle('hidden', t !== 'interval');
+      intDayField.classList.toggle('hidden', t !== 'interval');
     }
     typeSel.addEventListener('change', syncType);
     syncType();
+
+    function syncDayMode() {
+      Array.from(intDayChips.children).forEach((chip) => {
+        chip.classList.toggle('on', chip.dataset.mode === intDayMode);
+      });
+      intDayWrap.classList.toggle('hidden', intDayMode !== 'custom');
+    }
+    syncDayMode();
+
+    function intervalWeekdays() {
+      if (intDayMode === 'workdays') return [1, 2, 3, 4, 5];
+      if (intDayMode === 'all') return [];
+      return intDayBoxes.filter((cb) => cb.checked).map((cb) => Number(cb.value));
+    }
 
     const actions = el('div', 'form-actions');
     const back = el('button', 'btn ghost', '取消');
@@ -1969,12 +2022,16 @@
     const save = el('button', 'btn primary', isNew ? '新增' : '儲存');
     save.type = 'button';
     save.addEventListener('click', async () => {
+      const type = typeSel.value;
       const payload = {
         prompt: promptArea.value.trim(),
         name: (modal.querySelector('.sched-name-input').value || '').trim(),
-        schedule_type: typeSel.value,
+        schedule_type: type,
         time_hhmm: timeInput.value || '09:00',
-        weekdays: dayBoxes.filter((cb) => cb.checked).map((cb) => Number(cb.value)),
+        // 每種重複方式只送自己的星期設定，免得切換方式後留下上一個的日期。
+        weekdays: type === 'weekly'
+          ? dayBoxes.filter((cb) => cb.checked).map((cb) => Number(cb.value))
+          : (type === 'interval' ? intervalWeekdays() : []),
         interval_minutes: Number(intervalInput.value || 60),
         window_start_hhmm: winStart.value || '',
         window_end_hhmm: winEnd.value || '',
@@ -1984,6 +2041,8 @@
       };
       if (!payload.prompt) return toast('請輸入內容');
       if (payload.schedule_type === 'weekly' && !payload.weekdays.length) return toast('請選至少一天');
+      if (payload.schedule_type === 'interval' && intDayMode === 'custom'
+          && !payload.weekdays.length) return toast('請選至少一天');
       if (payload.window_start_hhmm && payload.window_end_hhmm
           && payload.window_start_hhmm === payload.window_end_hhmm) {
         return toast('開始與結束時間不可相同');
