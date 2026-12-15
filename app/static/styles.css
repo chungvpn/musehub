@@ -477,6 +477,45 @@ textarea.secret { min-height: 96px; font-family: ui-monospace, SFMono-Regular, M
 .muse-login-label { font-size: 13px; color: var(--text-dim); flex: 1 1 100%; }
 .muse-login .form-note.bad { color: var(--danger); }
 
+/* ---------- 定時討論 ---------- */
+.chat-head-actions .icon-btn { position: relative; }
+.icon-btn.has-schedules { color: var(--accent-2); }
+.icon-btn.has-schedules::after {
+  content: ""; position: absolute; top: 6px; right: 6px; width: 8px; height: 8px;
+  border-radius: 50%; background: var(--accent-2); box-shadow: 0 0 0 2px var(--panel);
+}
+.sched-list { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; }
+.sched-row {
+  display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--panel-2);
+}
+.sched-main { flex: 1; min-width: 0; }
+.sched-title {
+  font-weight: 600; font-size: 14px; display: flex; gap: 6px; align-items: center;
+  flex-wrap: wrap;
+}
+.sched-prompt {
+  font-size: 13px; margin-top: 2px; word-break: break-word; color: var(--text);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.sched-meta { color: var(--text-dim); font-size: 11.5px; margin-top: 4px; }
+.sched-meta.bad { color: var(--danger); }
+.sched-acts { display: flex; flex-direction: column; gap: 4px; flex: 0 0 auto; }
+.sched-acts .btn { padding: 5px 9px; font-size: 12px; min-width: 52px; }
+.sched-badge {
+  font-size: 11px; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text-dim);
+}
+.sched-badge.on { color: var(--ok); border-color: rgba(62, 207, 142, .45); }
+.sched-empty { color: var(--text-dim); font-size: 13px; padding: 8px 0; }
+.sched-weekdays { display: flex; gap: 5px; flex-wrap: wrap; }
+.sched-weekdays label {
+  display: flex; align-items: center; gap: 4px; border: 1px solid var(--line);
+  border-radius: 999px; padding: 5px 10px; font-size: 13px; background: var(--panel-2);
+}
+.sched-weekdays input { width: auto; }
+textarea.sched-prompt-input { min-height: 76px; line-height: 1.4; }
+
 /* ---------- mobile ---------- */
 @media (max-width: 860px) {
   .app { grid-template-columns: minmax(0, 1fr); }

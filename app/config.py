@@ -53,6 +53,9 @@ class Settings:
     muse_media_idle: float = 25.0
     allow_no_password: bool = False
     cookie_secure: bool = field(default=None)  # type: ignore[assignment]
+    # 定時討論：每幾秒檢查一次排程、錯過幾分鐘內還可以補跑
+    schedule_tick_seconds: float = 20.0
+    schedule_grace_minutes: float = 15.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -84,6 +87,8 @@ class Settings:
             muse_media_idle=_float("MUSE_MEDIA_IDLE", 25.0),
             allow_no_password=_bool("HUB_ALLOW_NO_PASSWORD", False),
             cookie_secure=(None if cert is None else cert.strip().lower() in ("1", "true", "yes")),
+            schedule_tick_seconds=_float("HUB_SCHEDULE_TICK", 20.0),
+            schedule_grace_minutes=_float("HUB_SCHEDULE_GRACE", 15.0),
         )
         if not s.password and not s.allow_no_password:
             raise RuntimeError(

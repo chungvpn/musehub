@@ -357,7 +357,7 @@ KINDS = {"error", "page", "auth", "expired", "unavailable", "network"}
 
 
 def test_every_error_message_fits_two_lines():
-    """Mason's rule: the red text stays short; the detail goes to the log."""
+    """使用者的要求：紅字要短，明細寫進 data/musehub.log。"""
     source = pathlib.Path(bl.__file__).read_text(encoding="utf-8")
     blocks = re.findall(r"raise BrowserLogin(?:Error|Unavailable)\((.*?)\)",
                         source, re.S)
@@ -393,7 +393,7 @@ async def test_first_page_failure_stays_short_and_logs_the_page_text(caplog):
 
     with caplog.at_level(logging.WARNING, logger="musehub.browser_login"):
         with pytest.raises(BrowserLoginError) as exc:
-            await manager.start(bot_id="bot1", identifier="muse@ooxxoo.net")
+            await manager.start(bot_id="bot1", identifier="muse@example.com")
 
     message = str(exc.value)
     assert exc.value.kind == "page"

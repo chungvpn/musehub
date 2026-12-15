@@ -1,6 +1,6 @@
 """前端同步：切換區網監聽器、以及視窗／分頁回到前景時，畫面要自己重連並補抓。
 
-v1.4.3 修的兩個缺口：
+v1.4.3 修的兩個缺口（1.4.4 沿用）：
 
 1. `waitForLan()` 在後端從 127.0.0.1 重綁到 0.0.0.0 之後只寫了
    `if (!state.sseOpen) connectSSE();`。舊的 EventSource 在伺服器關掉的瞬間
@@ -152,8 +152,8 @@ def test_the_version_and_service_worker_cache_moved_on():
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
     main_py = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
 
-    assert '/static/app.js?v=1.4.3' in html
-    assert '/static/styles.css?v=1.4.3' in html
-    assert "musehub-v13" in sw
-    assert "?v=1.4.2" not in html and "?v=1.4.2" not in sw
-    assert 'VERSION = "1.4.3"' in main_py
+    assert '/static/app.js?v=1.4.4' in html
+    assert '/static/styles.css?v=1.4.4' in html
+    assert "musehub-v14" in sw
+    assert "?v=1.4.3" not in html and "?v=1.4.3" not in sw
+    assert 'VERSION = "1.4.4"' in main_py

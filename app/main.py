@@ -5,6 +5,7 @@ import json
 import os
 import urllib.parse
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
@@ -22,13 +23,15 @@ from .muse.errors import MuseError
 from .paths import static_dir
 from .providers import KINDS, ProviderRegistry
 from .providers.base import ProviderError
+from .scheduler import (DEFAULT_TIMEZONE, SCHEDULE_TYPES, ScheduleError, Scheduler,
+                        build_schedule_fields, compute_next_run, to_iso)
 from .security import MIN_PASSWORD_LENGTH, SESSION_COOKIE, Security
 
 BASE_DIR = Path(__file__).resolve().parent
 # Frozen (.exe) builds keep the front-end under sys._MEIPASS/app/static; both
 # layouts resolve through app/paths.py.
 STATIC_DIR = static_dir()
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 
 
 def _client_ip(request: Request) -> str:
@@ -77,13 +80,16 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
     registry = ProviderRegistry(settings)
     hub = Hub(db, settings, registry, bus, security, store=store)
     login_manager = BrowserLoginManager(ttl_seconds=settings.muse_login_ttl)
+    scheduler = Scheduler(db, hub, bus, settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         login_manager.start_sweeper()
+        scheduler.start()
         try:
             yield
         finally:
+            await scheduler.aclose()
             await login_manager.aclose()
             await registry.close_all()
             db.close()
@@ -98,6 +104,7 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
     app.state.registry = registry
     app.state.browser_login = login_manager
     app.state.store = store
+    app.state.scheduler = scheduler
 
     # -- auth --------------------------------------------------------------
     def is_authed(request: Request) -> bool:
@@ -192,6 +199,27 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
 
     class MuseLoginCancelIn(BaseModel):
         login_session_id: str = Field(default="", max_length=64)
+
+    class ScheduleIn(BaseModel):
+        """定時討論：一句內容＋一張時間表。"""
+        prompt: str = Field(default="", max_length=4000)
+        name: str = Field(default="", max_length=60)
+        schedule_type: str = "daily"
+        time_hhmm: str = Field(default="09:00", max_length=5)
+        weekdays: list[int] = Field(default_factory=list, max_length=7)
+        interval_minutes: int = 60
+        timezone: str = Field(default=DEFAULT_TIMEZONE, max_length=40)
+        enabled: bool = True
+
+    class SchedulePatch(BaseModel):
+        prompt: str | None = Field(default=None, max_length=4000)
+        name: str | None = Field(default=None, max_length=60)
+        schedule_type: str | None = None
+        time_hhmm: str | None = Field(default=None, max_length=5)
+        weekdays: list[int] | None = Field(default=None, max_length=7)
+        interval_minutes: int | None = None
+        timezone: str | None = Field(default=None, max_length=40)
+        enabled: bool | None = None
 
     # -- public routes -----------------------------------------------------
     @app.get("/healthz")
@@ -588,6 +616,97 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
             raise HTTPException(status_code=404, detail="找不到聊天室")
         hub.request_stop(room_id)
         return {"ok": True}
+
+    # -- scheduled discussions（定時討論） ---------------------------------
+    def _publish_schedules(room_id: str) -> None:
+        bus.publish("schedules.changed", {"room_id": room_id})
+
+    def _next_run_text(fields: dict, after=None) -> str:
+        return to_iso(compute_next_run(
+            schedule_type=fields["schedule_type"], time_hhmm=fields["time_hhmm"],
+            weekdays=fields["weekdays"], interval_minutes=fields["interval_minutes"],
+            timezone_name=fields["timezone"], after=after))
+
+    def _schedule_now() -> datetime:
+        return datetime.now(timezone.utc)
+
+    @app.get("/api/rooms/{room_id}/schedules")
+    async def list_schedules(room_id: str, _: None = Depends(require_auth)):
+        if not db.get_room(room_id):
+            raise HTTPException(status_code=404, detail="找不到聊天室")
+        return {"schedules": db.list_schedules(room_id=room_id),
+                "timezone": DEFAULT_TIMEZONE,
+                "schedule_types": list(SCHEDULE_TYPES)}
+
+    @app.post("/api/rooms/{room_id}/schedules")
+    async def create_schedule(room_id: str, body: ScheduleIn, request: Request,
+                              _: None = Depends(require_auth)):
+        require_csrf(request)
+        room = db.get_room(room_id)
+        if not room:
+            raise HTTPException(status_code=404, detail="找不到聊天室")
+        try:
+            fields = build_schedule_fields(body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        next_run = _next_run_text(fields, _schedule_now()) if fields["enabled"] else None
+        row = db.create_schedule(
+            room_id=room_id, prompt=fields["prompt"], name=fields["name"],
+            schedule_type=fields["schedule_type"], time_hhmm=fields["time_hhmm"],
+            weekdays=fields["weekdays"], interval_minutes=fields["interval_minutes"],
+            timezone_name=fields["timezone"], enabled=fields["enabled"],
+            next_run_at=next_run)
+        _publish_schedules(room_id)
+        return {"schedule": row}
+
+    @app.patch("/api/schedules/{schedule_id}")
+    async def patch_schedule(schedule_id: str, body: SchedulePatch, request: Request,
+                             _: None = Depends(require_auth)):
+        require_csrf(request)
+        existing = db.get_schedule(schedule_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="找不到定時討論")
+        provided = {k: v for k, v in body.model_dump().items() if v is not None}
+        try:
+            fields = build_schedule_fields(provided, base=existing)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        changed_timing = any(k in provided for k in
+                            ("schedule_type", "time_hhmm", "weekdays",
+                             "interval_minutes", "timezone"))
+        was_enabled = bool(existing["enabled"])
+        next_run = existing.get("next_run_at")
+        if not fields["enabled"]:
+            next_run = None
+        elif changed_timing or not was_enabled or not next_run:
+            next_run = _next_run_text(fields, _schedule_now())
+        row = db.update_schedule(schedule_id, next_run_at=next_run, **fields)
+        _publish_schedules(existing["room_id"])
+        return {"schedule": row}
+
+    @app.delete("/api/schedules/{schedule_id}")
+    async def delete_schedule(schedule_id: str, request: Request,
+                              _: None = Depends(require_auth)):
+        require_csrf(request)
+        existing = db.get_schedule(schedule_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="找不到定時討論")
+        db.delete_schedule(schedule_id)
+        _publish_schedules(existing["room_id"])
+        return {"ok": True}
+
+    @app.post("/api/schedules/{schedule_id}/run")
+    async def run_schedule(schedule_id: str, request: Request,
+                           _: None = Depends(require_auth)):
+        """立即執行一次（測試用；不動下次時間、不計次數）. """
+        require_csrf(request)
+        try:
+            message = scheduler.run_now(schedule_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ScheduleError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "message": message}
 
     # -- live events -------------------------------------------------------
     @app.get("/api/events")

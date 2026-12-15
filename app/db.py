@@ -10,6 +10,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
+from .scheduler import DEFAULT_TIMEZONE, describe_schedule, normalise_weekdays
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS bots (
     id TEXT PRIMARY KEY,
@@ -91,6 +93,28 @@ CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    id TEXT PRIMARY KEY,
+    room_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    prompt TEXT NOT NULL DEFAULT '',
+    schedule_type TEXT NOT NULL DEFAULT 'daily',
+    time_hhmm TEXT NOT NULL DEFAULT '09:00',
+    weekdays TEXT NOT NULL DEFAULT '[]',
+    interval_minutes INTEGER NOT NULL DEFAULT 60,
+    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_at TEXT,
+    next_run_at TEXT,
+    last_status TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    run_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_tasks(enabled, next_run_at);
+CREATE INDEX IF NOT EXISTS idx_scheduled_room ON scheduled_tasks(room_id);
 """
 
 BOT_KINDS = ("muse", "openai", "gemini", "demo")
@@ -329,6 +353,8 @@ class Database:
             self._conn.execute("DELETE FROM room_members WHERE room_id = ?", (room_id,))
             self._conn.execute("DELETE FROM messages WHERE room_id = ?", (room_id,))
             self._conn.execute("DELETE FROM bot_sessions WHERE room_id = ?", (room_id,))
+            # 聊天室没了，定時討論也一起收掉：留著只会在每次 tick 回「聊天室不存在」。
+            self._conn.execute("DELETE FROM scheduled_tasks WHERE room_id = ?", (room_id,))
 
     def mark_read(self, room_id: str, message_id: int | None = None) -> None:
         row = self._one("SELECT MAX(id) AS m FROM messages WHERE room_id = ?", (room_id,))
@@ -465,3 +491,97 @@ class Database:
 
     def set_kv(self, key: str, value: str) -> None:
         self._write("INSERT OR REPLACE INTO kv (key, value) VALUES (?,?)", (key, value))
+
+    # -- scheduled discussions (定時討論) -----------------------------------
+    @staticmethod
+    def _schedule(row: sqlite3.Row) -> dict:
+        s = dict(row)
+        s["enabled"] = bool(s["enabled"])
+        try:
+            s["weekdays"] = normalise_weekdays(s.get("weekdays") or "[]")
+        except ValueError:
+            s["weekdays"] = []
+        s["interval_minutes"] = int(s.get("interval_minutes") or 0)
+        s["run_count"] = int(s.get("run_count") or 0)
+        s["summary"] = describe_schedule(s)
+        return s
+
+    def list_schedules(self, room_id: str | None = None,
+                       enabled_only: bool = False) -> list[dict]:
+        where, args = [], []
+        if room_id:
+            where.append("room_id = ?")
+            args.append(room_id)
+        if enabled_only:
+            where.append("enabled = 1")
+        sql = "SELECT * FROM scheduled_tasks"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY next_run_at IS NULL, next_run_at, created_at"
+        return [self._schedule(r) for r in self._query(sql, args)]
+
+    def get_schedule(self, schedule_id: str) -> dict | None:
+        row = self._one("SELECT * FROM scheduled_tasks WHERE id = ?", (schedule_id,))
+        return self._schedule(row) if row else None
+
+    def create_schedule(self, *, room_id: str, prompt: str, name: str = "",
+                        schedule_type: str = "daily", time_hhmm: str = "09:00",
+                        weekdays=(), interval_minutes: int = 60,
+                        timezone_name: str = DEFAULT_TIMEZONE, enabled: bool = True,
+                        next_run_at: str | None = None) -> dict:
+        sid = uuid.uuid4().hex
+        ts = now_iso()
+        self._write(
+            "INSERT INTO scheduled_tasks (id, room_id, name, prompt, schedule_type,"
+            " time_hhmm, weekdays, interval_minutes, timezone, enabled, next_run_at,"
+            " last_status, last_error, run_count, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, room_id, name, prompt, schedule_type, time_hhmm,
+             json.dumps(normalise_weekdays(weekdays)), int(interval_minutes),
+             timezone_name, 1 if enabled else 0,
+             next_run_at if enabled else None, "", "", 0, ts, ts))
+        return self.get_schedule(sid)  # type: ignore[return-value]
+
+    def update_schedule(self, schedule_id: str, **fields) -> dict | None:
+        allowed = {"prompt", "name", "schedule_type", "time_hhmm", "weekdays",
+                   "interval_minutes", "timezone", "enabled", "next_run_at",
+                   "last_run_at", "last_status", "last_error", "run_count"}
+        sets, args = ["updated_at = ?"], [now_iso()]
+        for key, value in fields.items():
+            if key not in allowed:
+                continue
+            if key == "weekdays":
+                value = json.dumps(normalise_weekdays(value))
+            elif key == "enabled":
+                value = 1 if value else 0
+            sets.append(f"{key} = ?")
+            args.append(value)
+        args.append(schedule_id)
+        self._write(f"UPDATE scheduled_tasks SET {', '.join(sets)} WHERE id = ?", args)
+        return self.get_schedule(schedule_id)
+
+    def delete_schedule(self, schedule_id: str) -> None:
+        self._write("DELETE FROM scheduled_tasks WHERE id = ?", (schedule_id,))
+
+    def due_schedules(self, now_text: str, limit: int = 20) -> list[dict]:
+        rows = self._query(
+            "SELECT * FROM scheduled_tasks WHERE enabled = 1 AND next_run_at IS NOT NULL"
+            " AND next_run_at <= ? ORDER BY next_run_at LIMIT ?", (now_text, limit))
+        return [self._schedule(r) for r in rows]
+
+    def claim_schedule(self, schedule_id: str, expected_next: str | None,
+                       next_run_at: str, now_text: str) -> bool:
+        """原子地搶下這一次執行；已經被別人推進時間就回 False。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE scheduled_tasks SET next_run_at = ?, last_run_at = ?,"
+                " last_status = 'running', last_error = '', run_count = run_count + 1,"
+                " updated_at = ? WHERE id = ? AND next_run_at IS ? AND enabled = 1",
+                (next_run_at, now_text, now_text, schedule_id, expected_next))
+            return (cur.rowcount or 0) == 1
+
+    def finish_schedule(self, schedule_id: str, status: str, error: str = "") -> dict | None:
+        self._write(
+            "UPDATE scheduled_tasks SET last_status = ?, last_error = ?, updated_at = ?"
+            " WHERE id = ?", (status, (error or "")[:200], now_iso(), schedule_id))
+        return self.get_schedule(schedule_id)

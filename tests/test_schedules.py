@@ -1,0 +1,657 @@
+"""定時討論（scheduled discussions）: time math, CRUD API, the due-trigger.
+
+The timetable is the one place where a bug costs real money — every fire is a
+full AI turn — so these tests pin down the parts that are easy to get wrong:
+
+* the next occurrence of every rule shape (daily / weekdays / weekly / interval)
+  computed in UTC+8 from a fixed "now";
+* at most one run per slot (guarded claim), even when two loops see the row;
+* a slot missed while the app was closed is skipped, not replayed;
+* the prompt goes through the ordinary ``Hub`` pipeline, so ``@all`` still
+  produces two rounds and the replies still land in the room + on the bus.
+"""
+
+import asyncio
+import time
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.attachments import AttachmentStore
+from app.config import Settings
+from app.db import Database
+from app.hub import EventBus, Hub
+from app.main import create_app
+from app.providers import ProviderRegistry
+from app.providers.base import ProviderError
+from app.scheduler import (DEFAULT_TIMEZONE, ScheduleError, Scheduler, compute_next_run,
+                           describe_schedule, normalise_weekdays, parse_hhmm, parse_iso,
+                           short_error, to_iso)
+from app.security import Security
+
+PASSWORD = "test-pin-1234"
+SHANGHAI = timezone(timedelta(hours=8))
+
+
+def settings_for(tmp_path, **overrides) -> Settings:
+    kwargs = dict(
+        db_path=str(tmp_path / "hub.db"),
+        password=PASSWORD,
+        secret="unit-test-secret",
+        user_name="使用者",
+        muse_reply_timeout=8.0,
+        muse_poll_interval=0.2,
+        muse_quiet_seconds=0.5,
+        api_timeout=8.0,
+        history_limit=50,
+        max_bot_replies_per_turn=8,
+        schedule_tick_seconds=0.05,
+        schedule_grace_minutes=15.0,
+    )
+    kwargs.update(overrides)
+    return Settings(**kwargs)
+
+
+def at_local(text: str) -> datetime:
+    """2026-12-15 09:30 in UTC+8 → aware datetime (Asia/Shanghai is fixed +8)."""
+    moment = datetime.fromisoformat(text).replace(tzinfo=SHANGHAI)
+    return moment.astimezone(timezone.utc)
+
+
+def wait_until(predicate, timeout=6.0, interval=0.02):
+    end = time.time() + timeout
+    while time.time() < end:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+async def await_until(predicate, timeout=6.0, interval=0.02):
+    end = time.time() + timeout
+    while time.time() < end:
+        if predicate():
+            return True
+        await asyncio.sleep(interval)
+    return predicate()
+
+
+# --------------------------------------------------------------------------- #
+# 時間計算
+# --------------------------------------------------------------------------- #
+def test_daily_picks_today_or_tomorrow():
+    # 2026-12-15 is a Tuesday.
+    assert compute_next_run(schedule_type="daily", time_hhmm="09:00",
+                            after=at_local("2026-12-15 08:00")) == \
+        at_local("2026-12-15 09:00")
+    # Exactly at the slot means the next one, never the same instant again.
+    assert compute_next_run(schedule_type="daily", time_hhmm="09:00",
+                            after=at_local("2026-12-15 09:00")) == \
+        at_local("2026-12-16 09:00")
+    assert compute_next_run(schedule_type="daily", time_hhmm="09:00",
+                            after=at_local("2026-12-15 23:30")) == \
+        at_local("2026-12-16 09:00")
+
+
+def test_weekdays_skip_the_weekend():
+    friday = "2026-12-18"
+    saturday = "2026-12-19"
+    next_friday = "2026-12-25"
+    assert compute_next_run(schedule_type="weekdays", time_hhmm="09:00",
+                            after=at_local(f"{friday} 10:00")) == \
+        at_local("2026-12-21 09:00")
+    assert compute_next_run(schedule_type="weekdays", time_hhmm="09:00",
+                            after=at_local(f"{saturday} 10:00")) == \
+        at_local("2026-12-21 09:00")
+    assert compute_next_run(schedule_type="weekdays", time_hhmm="09:00",
+                            after=at_local(f"{next_friday} 08:00")) == \
+        at_local(f"{next_friday} 09:00")
+
+
+def test_weekly_only_on_the_chosen_days():
+    # 2026-12-15 Tuesday; Wed and Fri chosen.
+    nxt = compute_next_run(schedule_type="weekly", time_hhmm="07:30", weekdays=[3, 5],
+                           after=at_local("2026-12-15 09:00"))
+    assert nxt == at_local("2026-12-16 07:30")
+    nxt = compute_next_run(schedule_type="weekly", time_hhmm="07:30", weekdays=[3, 5],
+                           after=at_local("2026-12-16 08:00"))
+    assert nxt == at_local("2026-12-18 07:30")
+    # Same weekday, one week later.
+    nxt = compute_next_run(schedule_type="weekly", time_hhmm="07:30", weekdays=[2],
+                           after=at_local("2026-12-15 08:00"))
+    assert nxt == at_local("2026-12-22 07:30")
+
+
+def test_interval_adds_its_minutes():
+    nxt = compute_next_run(schedule_type="interval", interval_minutes=45,
+                           after=at_local("2026-12-15 09:00"))
+    assert nxt == at_local("2026-12-15 09:45")
+    assert parse_iso(to_iso(nxt)) == nxt
+
+
+def test_timezone_offsets_are_honoured():
+    # 09:00 in Tokyo is 00:00 UTC; 09:00 in Shanghai is 01:00 UTC.
+    tokyo = compute_next_run(schedule_type="daily", time_hhmm="09:00",
+                             timezone_name="Asia/Tokyo", after=at_local("2026-12-15 07:00"))
+    shanghai = compute_next_run(schedule_type="daily", time_hhmm="09:00",
+                                timezone_name="Asia/Shanghai",
+                                after=at_local("2026-12-15 07:00"))
+    assert tokyo != shanghai
+    assert tokyo == at_local("2026-12-15 08:00")  # 09:00 JST == 08:00 CST
+    assert shanghai == at_local("2026-12-15 09:00")
+
+
+def test_bad_values_are_rejected_with_short_messages():
+    with pytest.raises(ValueError):
+        parse_hhmm("24:00")
+    with pytest.raises(ValueError):
+        parse_hhmm("9點")
+    with pytest.raises(ValueError):
+        compute_next_run(schedule_type="weekly", time_hhmm="09:00", weekdays=[])
+    with pytest.raises(ValueError):
+        compute_next_run(schedule_type="interval", interval_minutes=0)
+    with pytest.raises(ValueError):
+        compute_next_run(schedule_type="daily", timezone_name="Mars/Olympus")
+    with pytest.raises(ValueError):
+        compute_next_run(schedule_type="hourly")
+    with pytest.raises(ValueError):
+        normalise_weekdays([0, 1])
+    for message in ("不支援的重複方式", "時間格式需為 HH:MM", "請選擇至少一天",
+                    "間隔需為 1-1440 分鐘", "不支援的時區"):
+        assert len(message) <= 45
+
+
+def test_hhmm_accepts_a_single_digit_hour():
+    assert parse_hhmm("9:05") == (9, 5)
+    assert parse_hhmm("09：05") == (9, 5)  # full-width colon from a phone keyboard
+
+
+def test_weekdays_parse_every_shape_the_api_can_send():
+    assert normalise_weekdays([3, 1, 3]) == [1, 3]
+    assert normalise_weekdays("1,3,5") == [1, 3, 5]
+    assert normalise_weekdays("[1, 3]") == [1, 3]
+    assert normalise_weekdays(None) == []
+    assert normalise_weekdays([]) == []
+
+
+def test_summary_lines_read_like_a_person_wrote_them():
+    assert describe_schedule({"schedule_type": "daily", "time_hhmm": "09:00"}) == "每天 09:00"
+    assert describe_schedule({"schedule_type": "weekdays", "time_hhmm": "09:00"}) == "週一至週五 09:00"
+    assert describe_schedule({"schedule_type": "weekly", "time_hhmm": "07:30",
+                              "weekdays": [1, 3]}) == "每週一、三 07:30"
+    assert describe_schedule({"schedule_type": "weekly", "time_hhmm": "07:30",
+                              "weekdays": "[1,2,3,4,5]"}) == "週一至週五 07:30"
+    assert describe_schedule({"schedule_type": "interval", "interval_minutes": 30}) == "每 30 分鐘"
+    assert describe_schedule({"schedule_type": "interval", "interval_minutes": 120}) == "每 2 小時"
+
+
+def test_short_error_stays_within_two_lines():
+    assert len(short_error("a" * 200)) <= 40
+    assert "\n" not in short_error("第一行\n第二行")
+
+
+# --------------------------------------------------------------------------- #
+# CRUD API
+# --------------------------------------------------------------------------- #
+def make_bot(client, name="Echo"):
+    r = client.post("/api/bots", json={"name": name, "kind": "demo", "emoji": "🐣",
+                                       "color": "#3ECF8E"})
+    assert r.status_code == 200, r.text
+    return r.json()["bot"]
+
+
+def make_group(client, bots, auto_mode="discuss", name="討論室"):
+    r = client.post("/api/rooms", json={"kind": "group", "name": name,
+                                        "member_ids": [b["id"] for b in bots],
+                                        "auto_mode": auto_mode})
+    assert r.status_code == 200, r.text
+    return r.json()["room"]
+
+
+@pytest.fixture()
+def room(auth_client):
+    bot = make_bot(auth_client)
+    return make_group(auth_client, [bot])
+
+
+def test_create_list_patch_delete(auth_client, room):
+    created = auth_client.post(f"/api/rooms/{room['id']}/schedules", json={
+        "prompt": "@all 討論今天重點", "name": "盤前", "schedule_type": "daily",
+        "time_hhmm": "09:00",
+    })
+    assert created.status_code == 200, created.text
+    schedule = created.json()["schedule"]
+    assert schedule["prompt"] == "@all 討論今天重點"
+    assert schedule["name"] == "盤前"
+    assert schedule["summary"] == "每天 09:00"
+    assert schedule["enabled"] is True
+    assert parse_iso(schedule["next_run_at"]) > datetime.now(timezone.utc)
+    assert schedule["last_status"] == ""
+
+    listed = auth_client.get(f"/api/rooms/{room['id']}/schedules").json()
+    assert [s["id"] for s in listed["schedules"]] == [schedule["id"]]
+    assert listed["timezone"] == DEFAULT_TIMEZONE
+    assert "interval" in listed["schedule_types"]
+
+    patched = auth_client.patch(f"/api/schedules/{schedule['id']}", json={
+        "time_hhmm": "07:30", "schedule_type": "weekdays"})
+    assert patched.status_code == 200, patched.text
+    row = patched.json()["schedule"]
+    assert row["summary"] == "週一至週五 07:30"
+    local = parse_iso(row["next_run_at"]).astimezone(SHANGHAI)
+    assert (local.hour, local.minute) == (7, 30)
+    assert local.isoweekday() <= 5
+
+    # Turning it off clears the next slot; turning it back on schedules a new one.
+    off = auth_client.patch(f"/api/schedules/{schedule['id']}", json={"enabled": False})
+    assert off.json()["schedule"]["enabled"] is False
+    assert off.json()["schedule"]["next_run_at"] is None
+    on = auth_client.patch(f"/api/schedules/{schedule['id']}", json={"enabled": True})
+    assert on.json()["schedule"]["enabled"] is True
+    assert on.json()["schedule"]["next_run_at"]
+
+    assert auth_client.delete(f"/api/schedules/{schedule['id']}").status_code == 200
+    assert auth_client.get(f"/api/rooms/{room['id']}/schedules").json()["schedules"] == []
+    assert auth_client.patch(f"/api/schedules/{schedule['id']}",
+                             json={"name": "x"}).status_code == 404
+
+
+def test_weekly_schedule_round_trips_its_days(auth_client, room):
+    r = auth_client.post(f"/api/rooms/{room['id']}/schedules", json={
+        "prompt": "@all 週會", "schedule_type": "weekly", "time_hhmm": "10:00",
+        "weekdays": [1, 4]})
+    assert r.status_code == 200, r.text
+    assert r.json()["schedule"]["weekdays"] == [1, 4]
+    assert r.json()["schedule"]["summary"] == "每週一、四 10:00"
+
+
+def test_interval_schedule_has_no_wall_clock(auth_client, room):
+    before = datetime.now(timezone.utc)
+    r = auth_client.post(f"/api/rooms/{room['id']}/schedules", json={
+        "prompt": "@all 每半小時看一下", "schedule_type": "interval", "interval_minutes": 30})
+    assert r.status_code == 200, r.text
+    row = r.json()["schedule"]
+    assert row["summary"] == "每 30 分鐘"
+    delta = parse_iso(row["next_run_at"]) - before
+    assert timedelta(minutes=29) < delta <= timedelta(minutes=31)
+
+
+@pytest.mark.parametrize("body,detail", [
+    ({"prompt": ""}, "請輸入定時內容"),
+    ({"prompt": "  "}, "請輸入定時內容"),
+    ({"prompt": "hi", "schedule_type": "hourly"}, "不支援的重複方式"),
+    ({"prompt": "hi", "time_hhmm": "25:00"}, "時間格式需為 HH:MM"),
+    ({"prompt": "hi", "schedule_type": "weekly", "weekdays": []}, "請選擇至少一天"),
+    ({"prompt": "hi", "schedule_type": "interval", "interval_minutes": 0}, "間隔需為 1-1440 分鐘"),
+    ({"prompt": "hi", "timezone": "Mars/Olympus"}, "不支援的時區"),
+    ({"prompt": "hi", "weekdays": [9]}, "星期需為 1-7（週一為 1）"),
+])
+def test_create_says_what_is_wrong_in_one_short_line(auth_client, room, body, detail):
+    r = auth_client.post(f"/api/rooms/{room['id']}/schedules", json=body)
+    assert r.status_code == 400
+    assert r.json()["detail"] == detail
+    assert len(r.json()["detail"]) <= 45
+
+
+def test_unknown_room_or_schedule_is_404(auth_client):
+    assert auth_client.post("/api/rooms/nope/schedules",
+                            json={"prompt": "hi"}).status_code == 404
+    assert auth_client.get("/api/rooms/nope/schedules").status_code == 404
+    assert auth_client.post("/api/schedules/nope/run").status_code == 404
+    assert auth_client.delete("/api/schedules/nope").status_code == 404
+
+
+def test_schedules_need_the_csrf_header(client, auth_client, room):
+    bare = TestClient(auth_client.app)
+    # A fresh client has no session cookie, so this is 401 — the point is that a
+    # logged-in request without X-MuseHub never writes anything.
+    auth_client.headers.pop("X-MuseHub", None)
+    try:
+        r = auth_client.post(f"/api/rooms/{room['id']}/schedules", json={"prompt": "hi"})
+        assert r.status_code == 403
+    finally:
+        auth_client.headers.update({"X-MuseHub": "1"})
+    assert bare.get(f"/api/rooms/{room['id']}/schedules").status_code == 401
+
+
+def test_run_now_posts_the_prompt_and_the_bot_answers(auth_client, room):
+    created = auth_client.post(f"/api/rooms/{room['id']}/schedules", json={
+        "prompt": "@Echo 現在測一次", "schedule_type": "daily", "time_hhmm": "23:59"})
+    schedule = created.json()["schedule"]
+    next_before = schedule["next_run_at"]
+
+    run = auth_client.post(f"/api/schedules/{schedule['id']}/run")
+    assert run.status_code == 200, run.text
+    assert run.json()["message"]["text"] == "@Echo 現在測一次"
+
+    def answered():
+        msgs = auth_client.get(f"/api/rooms/{room['id']}/messages").json()["messages"]
+        return [m for m in msgs if m["sender_type"] == "bot" and m["status"] == "done"]
+
+    assert wait_until(answered, timeout=8.0)
+    assert wait_until(lambda: auth_client.get(
+        f"/api/rooms/{room['id']}/schedules").json()["schedules"][0]["last_status"] == "ok",
+        timeout=5.0)
+    after = auth_client.get(f"/api/rooms/{room['id']}/schedules").json()["schedules"][0]
+    assert after["next_run_at"] == next_before  # a test run never moves the slot
+    assert after["run_count"] == 0
+
+
+def test_deleting_the_room_deletes_its_schedules(auth_client, room):
+    auth_client.post(f"/api/rooms/{room['id']}/schedules", json={"prompt": "hi"})
+    assert auth_client.delete(f"/api/rooms/{room['id']}").status_code == 200
+    assert auth_client.app.state.db.list_schedules(room_id=room["id"]) == []
+
+
+# --------------------------------------------------------------------------- #
+# 排程器（直接驅動 tick，不動背景迴圈）
+# --------------------------------------------------------------------------- #
+class FakeProvider:
+    def __init__(self, text="這是回覆", error=None, error_kind="provider"):
+        self.text = text
+        self.error = error
+        self.error_kind = error_kind
+        self.calls = 0
+
+    async def stream(self, ctx):
+        self.calls += 1
+        if self.error:
+            raise ProviderError(self.error, kind=self.error_kind)
+        yield self.text
+
+    async def test(self):
+        return {"ok": True, "detail": "ok", "info": {}}
+
+    async def aclose(self):
+        return None
+
+
+@pytest.fixture()
+async def harness(tmp_path):
+    settings = settings_for(tmp_path)
+    db = Database(settings.db_path)
+    store = AttachmentStore(str(tmp_path / "uploads"))
+    security = Security(settings.password, settings.secret, settings.session_days, store=db)
+    bus = EventBus()
+    registry = ProviderRegistry(settings)
+    hub = Hub(db, settings, registry, bus, security, store=store)
+    scheduler = Scheduler(db, hub, bus, settings, tick_seconds=0.05)
+    h = SimpleNamespace(settings=settings, db=db, bus=bus, registry=registry, hub=hub,
+                        scheduler=scheduler, providers={})
+
+    def provider_for(bot):
+        return h.providers[bot["id"]]
+
+    def add_bot(name, provider):
+        bot = db.create_bot(name=name, kind="demo", emoji="🤖", color="#6C8CFF",
+                            secret_enc="", status="ok")
+        h.providers[bot["id"]] = provider
+        return bot
+
+    h.add_bot = add_bot
+    h.group = lambda bots, auto_mode="none", name="討論室": db.create_room(
+        kind="group", name=name, member_ids=[b["id"] for b in bots], auto_mode=auto_mode)
+    registry.get = provider_for
+    try:
+        yield h
+    finally:
+        await scheduler.aclose()
+        await registry.close_all()
+        db.close()
+
+
+def due_schedule(harness, room, *, minutes_ago=1, prompt="@all 討論今天重點", **extra):
+    """A schedule whose slot has already passed (so the next tick picks it up)."""
+    when = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    payload = dict(schedule_type="daily", time_hhmm="09:00", enabled=True)
+    payload.update(extra)
+    return harness.db.create_schedule(room_id=room["id"], prompt=prompt,
+                                      next_run_at=to_iso(when), **payload)
+
+
+async def test_tick_sends_the_prompt_and_saves_the_replies(harness):
+    a = harness.add_bot("阿明", FakeProvider("我來說 A"))
+    b = harness.add_bot("小美", FakeProvider("我來說 B"))
+    room = harness.group([a, b])
+    schedule = due_schedule(harness, room)
+
+    events = []
+
+    async def pump():
+        async for item in harness.bus.subscribe():
+            events.append(item)
+
+    watcher = asyncio.create_task(pump())
+    await asyncio.sleep(0.05)
+
+    fired = await harness.scheduler.tick()
+    assert fired == [schedule["id"]]
+
+    messages = harness.db.list_messages(room["id"])
+    assert messages[0]["sender_type"] == "user"
+    assert messages[0]["text"] == "@all 討論今天重點"
+    # @all is two bounded passes over both members — the ordinary pipeline.
+    assert await await_until(lambda: len([m for m in harness.db.list_messages(room["id"])
+                                          if m["sender_type"] == "bot"
+                                          and m["status"] == "done"]) == 4)
+
+    row = harness.db.get_schedule(schedule["id"])
+    assert row["last_status"] == "ok"
+    assert row["last_error"] == ""
+    assert row["run_count"] == 1
+    assert parse_iso(row["next_run_at"]) > datetime.now(timezone.utc)
+
+    await await_until(lambda: any(e["event"] == "message.created"
+                                 and e["data"]["message"]["text"] == "@all 討論今天重點"
+                                 for e in events), timeout=2.0)
+    await await_until(lambda: any(e["event"] == "schedules.changed" for e in events),
+                      timeout=2.0)
+    assert any(e["event"] == "typing" for e in events)
+    watcher.cancel()
+
+
+async def test_a_slot_never_fires_twice(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    schedule = due_schedule(harness, room, prompt="@all 一次就好")
+
+    assert await harness.scheduler.tick() == [schedule["id"]]
+    assert await asyncio.sleep(0.2) is None  # let the turn finish
+    assert await harness.scheduler.tick() == []
+    assert await harness.scheduler.tick() == []
+
+    user_messages = [m for m in harness.db.list_messages(room["id"])
+                     if m["sender_type"] == "user"]
+    assert len(user_messages) == 1
+    assert harness.db.get_schedule(schedule["id"])["run_count"] == 1
+
+
+async def test_claim_is_guarded_so_two_loops_cannot_share_a_slot(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot])
+    schedule = due_schedule(harness, room)
+    stale = schedule["next_run_at"]
+    now_text = to_iso(datetime.now(timezone.utc))
+
+    assert harness.db.claim_schedule(schedule["id"], stale, "2030-01-01T00:00:00Z", now_text) is True
+    assert harness.db.claim_schedule(schedule["id"], stale, "2030-01-01T00:00:00Z", now_text) is False
+    # A disabled schedule cannot be claimed either.
+    other = due_schedule(harness, room, enabled=False)
+    assert harness.db.claim_schedule(other["id"], other["next_run_at"],
+                                     "2030-01-01T00:00:00Z", now_text) is False
+
+
+async def test_a_missed_slot_is_skipped_not_replayed(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    schedule = due_schedule(harness, room, minutes_ago=180)  # louder than the 15 min grace
+
+    assert await harness.scheduler.tick() == []
+    row = harness.db.get_schedule(schedule["id"])
+    assert row["last_status"] == "skipped"
+    assert row["last_error"] == "錯過排定時間"
+    assert row["run_count"] == 1  # the claim still moved the slot forward
+    assert parse_iso(row["next_run_at"]) > datetime.now(timezone.utc)
+    assert [m for m in harness.db.list_messages(room["id"]) if m["sender_type"] == "user"] == []
+
+
+async def test_a_late_slot_inside_the_grace_window_still_runs(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    schedule = due_schedule(harness, room, minutes_ago=3, prompt="@all 遲到一點")
+
+    assert await harness.scheduler.tick() == [schedule["id"]]
+    assert await await_until(lambda: harness.db.get_schedule(schedule["id"])["last_status"] == "ok")
+
+
+async def test_disabled_and_future_schedules_are_left_alone(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    due_schedule(harness, room, enabled=False)
+    harness.db.create_schedule(room_id=room["id"], prompt="以後再說",
+                               next_run_at=to_iso(datetime.now(timezone.utc)
+                                                  + timedelta(hours=2)))
+    assert await harness.scheduler.tick() == []
+    assert [m for m in harness.db.list_messages(room["id"])
+            if m["sender_type"] == "user"] == []
+
+
+async def test_interval_slot_advances_from_now(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    schedule = due_schedule(harness, room, minutes_ago=5, schedule_type="interval",
+                            interval_minutes=30, prompt="@all 每半小時")
+    before = datetime.now(timezone.utc)
+    assert await harness.scheduler.tick() == [schedule["id"]]
+    nxt = parse_iso(harness.db.get_schedule(schedule["id"])["next_run_at"])
+    # The next slot is 30 minutes from now, not 30 minutes after the missed one
+    # (which would sit in the past and fire again on the very next tick).
+    assert timedelta(minutes=29) < (nxt - before) <= timedelta(minutes=31)
+    assert await harness.scheduler.tick() == []
+
+
+async def test_a_room_without_members_is_an_error_not_a_crash(harness):
+    room = harness.db.create_room(kind="group", name="空群組", member_ids=[])
+    schedule = due_schedule(harness, room)
+    assert await harness.scheduler.tick() == []
+    row = harness.db.get_schedule(schedule["id"])
+    assert row["last_status"] == "error"
+    assert row["last_error"] == "聊天室沒有成員"
+
+
+async def test_a_failing_reply_lands_in_last_error(harness):
+    bot = harness.add_bot("壞掉", FakeProvider(error="通道錯誤：無法連線", error_kind="auth"))
+    room = harness.group([bot])
+    schedule = due_schedule(harness, room, prompt="@壞掉 你在嗎")
+    assert await harness.scheduler.tick() == [schedule["id"]]
+    assert await await_until(
+        lambda: harness.db.get_schedule(schedule["id"])["last_status"] == "error")
+    row = harness.db.get_schedule(schedule["id"])
+    assert "通道錯誤" in row["last_error"]
+    assert len(row["last_error"]) <= 45
+
+
+async def test_a_prompt_nobody_answers_says_so(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="none")  # no @mention → no responder
+    schedule = due_schedule(harness, room, prompt="沒有點名")
+    assert await harness.scheduler.tick() == [schedule["id"]]
+    assert await await_until(
+        lambda: harness.db.get_schedule(schedule["id"])["last_status"] == "error")
+    assert harness.db.get_schedule(schedule["id"])["last_error"] == "沒有成員回覆（請在內容用 @all）"
+
+
+async def test_run_now_does_not_move_the_slot(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    nxt = to_iso(datetime.now(timezone.utc) + timedelta(hours=3))
+    schedule = harness.db.create_schedule(room_id=room["id"], prompt="@all 先試一次",
+                                          next_run_at=nxt)
+    message = harness.scheduler.run_now(schedule["id"])
+    assert message["text"] == "@all 先試一次"
+    row = harness.db.get_schedule(schedule["id"])
+    assert row["next_run_at"] == nxt
+    assert row["run_count"] == 0
+    assert await await_until(lambda: harness.db.get_schedule(schedule["id"])["last_status"] == "ok")
+    with pytest.raises(LookupError):
+        harness.scheduler.run_now("nope")
+
+
+async def test_dispatch_refuses_a_broken_schedule(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot])
+    with pytest.raises(ScheduleError):
+        harness.scheduler.dispatch({"room_id": room["id"], "prompt": "   "})
+    with pytest.raises(ScheduleError):
+        harness.scheduler.dispatch({"room_id": "gone", "prompt": "hi"})
+
+
+async def test_a_broken_row_is_switched_off_instead_of_retried_forever(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    schedule = due_schedule(harness, room)
+    harness.db.update_schedule(schedule["id"], time_hhmm="25:99")
+    assert await harness.scheduler.tick() == []
+    row = harness.db.get_schedule(schedule["id"])
+    assert row["enabled"] is False
+    assert row["last_status"] == "error"
+    assert await harness.scheduler.tick() == []
+
+
+async def test_the_background_loop_fires_and_stops_cleanly(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    schedule = due_schedule(harness, room, prompt="@all 迴圈測試")
+    task = harness.scheduler.start()
+    assert task is harness.scheduler.start()  # idempotent
+    assert await await_until(
+        lambda: [m for m in harness.db.list_messages(room["id"]) if m["sender_type"] == "user"],
+        timeout=5.0)
+    await harness.scheduler.aclose()
+    assert task.cancelled() or task.done()
+    assert harness.scheduler._task is None
+    assert harness.db.get_schedule(schedule["id"])["run_count"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# 應用程式：lifespan 真的把排程器跑起來
+# --------------------------------------------------------------------------- #
+def test_the_app_starts_the_scheduler_and_fires_a_due_task(tmp_path):
+    settings = settings_for(tmp_path, schedule_tick_seconds=0.1)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert client.post("/api/login", json={"password": PASSWORD}).status_code == 200
+        client.headers.update({"X-MuseHub": "1"})
+        assert app.state.scheduler is not None
+
+        bot = make_bot(client)
+        room = make_group(client, [bot])
+        created = client.post(f"/api/rooms/{room['id']}/schedules", json={
+            "prompt": "@Echo 排程上場", "schedule_type": "daily", "time_hhmm": "09:00"})
+        schedule = created.json()["schedule"]
+
+        # Move its slot a minute into the past, as if the clock had just come due.
+        app.state.db.update_schedule(
+            schedule["id"],
+            next_run_at=to_iso(datetime.now(timezone.utc) - timedelta(minutes=1)))
+
+        def fired():
+            msgs = client.get(f"/api/rooms/{room['id']}/messages").json()["messages"]
+            return any(m["sender_type"] == "user" and m["text"] == "@Echo 排程上場"
+                       for m in msgs)
+
+        assert wait_until(fired, timeout=8.0)
+        assert wait_until(lambda: any(
+            m["sender_type"] == "bot" and m["status"] == "done"
+            for m in client.get(f"/api/rooms/{room['id']}/messages").json()["messages"]),
+            timeout=8.0)
+        assert wait_until(lambda: client.get(
+            f"/api/rooms/{room['id']}/schedules").json()["schedules"][0]["last_status"] == "ok",
+            timeout=5.0)
+        row = client.get(f"/api/rooms/{room['id']}/schedules").json()["schedules"][0]
+        assert row["run_count"] == 1
+        assert parse_iso(row["next_run_at"]) > datetime.now(timezone.utc)
+    # Leaving the context closed the lifespan; the loop task must be gone.
+    assert app.state.scheduler._task is None

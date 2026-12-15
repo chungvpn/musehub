@@ -103,7 +103,7 @@
 
   /* ---------------- login ---------------- */
   // 未設定登入密碼時伺服器直接放行，登入頁根本不會出現；有設密碼的部署
-  // （例如線上 hub.ooxxoo.net）才會走到這裡。
+  // （例如有設密碼的線上部署）才會走到這裡。
   function showLogin() {
     $('#app').classList.add('hidden');
     $('#settings-screen').classList.add('hidden');
@@ -230,6 +230,12 @@
       renderStopButton();
     });
     on('turn.done', () => { renderStopButton(); });
+    on('schedules.changed', ({ room_id }) => {
+      if (!state.room || state.room.id !== room_id) return;
+      refreshScheduleBadge();
+      // 清單開著才重畫；正在編輯表單時不動它。
+      if ($('#modal .sched-list')) renderSchedulesModal();
+    });
   }
 
   /* ---------------- 回到前景時把畫面補回來 ---------------- */
@@ -383,6 +389,7 @@
     await refreshCurrentMessages();
     renderMessages();
     markRead(roomId);
+    refreshScheduleBadge();
     history.replaceState(null, '', `#room-${encodeURIComponent(roomId)}`);
     if (window.innerWidth > 860) $('#composer-input').focus();
   }
@@ -1659,6 +1666,294 @@
     openModal(modal);
   }
 
+  /* ---------------- 定時討論 ---------------- */
+  // 一個排程＝一句送進聊天室的話＋一張時間表。時間到後端會用跟手動送出完全
+  // 相同的流程（add_user_message → turn），所以 @all、自動討論、歷史與 SSE 都一樣。
+  async function fetchSchedules(roomId) {
+    try {
+      const data = await api(`/api/rooms/${roomId}/schedules`, { silent: true });
+      return data.schedules || [];
+    } catch (_) { return null; }
+  }
+
+  async function refreshScheduleBadge() {
+    const btn = $('#btn-schedule');
+    if (!btn) return;
+    if (!state.room) { btn.classList.remove('has-schedules'); return; }
+    const list = await fetchSchedules(state.room.id);
+    const active = (list || []).filter((s) => s.enabled).length;
+    btn.classList.toggle('has-schedules', active > 0);
+    btn.title = active ? `定時討論（${active} 個啟用）` : '定時討論';
+  }
+
+  function nextRunText(iso) {
+    const d = new Date(iso);
+    if (!iso || Number.isNaN(d.getTime())) return '';
+    const pad = (n) => String(n).padStart(2, '0');
+    const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const now = new Date();
+    const dayOf = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const days = Math.round((dayOf(d) - dayOf(now)) / 86400000);
+    if (days === 0) return `今天 ${hm}`;
+    if (days === 1) return `明天 ${hm}`;
+    if (days > 1 && days < 7) return `週${'日一二三四五六'[d.getDay()]} ${hm}`;
+    return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+  }
+
+  function scheduleMetaText(s) {
+    const bits = [];
+    if (s.enabled && s.next_run_at) bits.push('下次 ' + nextRunText(s.next_run_at));
+    else if (!s.enabled) bits.push('已暫停');
+    if (s.last_status === 'running') bits.push('執行中');
+    else if (s.last_status === 'error') bits.push('上次失敗：' + (s.last_error || '錯誤'));
+    else if (s.last_status === 'skipped') bits.push('上次略過');
+    else if (s.last_status === 'ok' && s.last_run_at) bits.push('上次 ' + nextRunText(s.last_run_at) + ' 正常');
+    return bits.join(' ・ ');
+  }
+
+  function scheduleRow(s) {
+    const row = el('div', 'sched-row');
+    const main = el('div', 'sched-main');
+    const title = el('div', 'sched-title');
+    title.appendChild(el('span', '', s.summary || '—'));
+    title.appendChild(el('span', 'sched-badge ' + (s.enabled ? 'on' : 'off'),
+      s.enabled ? '啟用' : '暫停'));
+    main.appendChild(title);
+    const text = ((s.name ? s.name + '：' : '') + (s.prompt || '')).trim();
+    main.appendChild(el('div', 'sched-prompt', text.length > 120 ? text.slice(0, 120) + '…' : text));
+    const meta = scheduleMetaText(s);
+    if (meta) main.appendChild(el('div', 'sched-meta' + (s.last_status === 'error' ? ' bad' : ''), meta));
+    row.appendChild(main);
+
+    const acts = el('div', 'sched-acts');
+    const run = el('button', 'btn small', '▶');
+    run.type = 'button';
+    run.title = '立即執行一次（不會改下次時間）';
+    run.addEventListener('click', async () => {
+      run.disabled = true;
+      run.textContent = '…';
+      try {
+        await api(`/api/schedules/${s.id}/run`, { method: 'POST', silent: true });
+        toast('已送出，回覆會出現在聊天室', 4000);
+      } catch (err) {
+        toast((err.message || '執行失敗').slice(0, 45), 5000);
+      } finally {
+        run.disabled = false;
+        run.textContent = '▶';
+      }
+      await renderSchedulesModal();
+    });
+    const toggle = el('button', 'btn small', s.enabled ? '暫停' : '啟用');
+    toggle.type = 'button';
+    toggle.addEventListener('click', async () => {
+      toggle.disabled = true;
+      try {
+        await api(`/api/schedules/${s.id}`, { method: 'PATCH', body: { enabled: !s.enabled }, silent: true });
+        toast(s.enabled ? '已暫停這個排程' : '已啟用這個排程');
+      } catch (err) {
+        toast((err.message || '切換失敗').slice(0, 45), 5000);
+      }
+      await renderSchedulesModal();
+      await refreshScheduleBadge();
+    });
+    const edit = el('button', 'btn small', '編輯');
+    edit.type = 'button';
+    edit.addEventListener('click', () => openScheduleForm(s));
+    const del = el('button', 'btn small danger', '刪除');
+    del.type = 'button';
+    del.addEventListener('click', async () => {
+      if (!confirm('確定刪除這個定時討論？')) return;
+      try {
+        await api(`/api/schedules/${s.id}`, { method: 'DELETE', silent: true });
+        toast('已刪除');
+      } catch (err) {
+        toast((err.message || '刪除失敗').slice(0, 45), 5000);
+      }
+      await renderSchedulesModal();
+      await refreshScheduleBadge();
+    });
+    [run, toggle, edit, del].forEach((b) => acts.appendChild(b));
+    row.appendChild(acts);
+    return row;
+  }
+
+  async function renderSchedulesModal() {
+    const room = state.room;
+    if (!room) return;
+    const list = await fetchSchedules(room.id);
+    const modal = el('div');
+    modal.appendChild(el('h3', '', '⏰ 定時討論'));
+    modal.appendChild(el('p', 'sub', '時間到會自動把內容送進這個聊天室，回覆就跟平常一樣。時間以台北／上海（UTC+8）計算。'));
+    const box = el('div', 'sched-list');
+    if (!list) box.appendChild(el('div', 'sched-empty', '讀不到排程，請稍後再試。'));
+    else if (!list.length) box.appendChild(el('div', 'sched-empty', '還沒有排程。'));
+    (list || []).forEach((s) => box.appendChild(scheduleRow(s)));
+    modal.appendChild(box);
+
+    const actions = el('div', 'form-actions');
+    const close = el('button', 'btn ghost', '關閉');
+    close.type = 'button';
+    close.addEventListener('click', closeModal);
+    const add = el('button', 'btn primary', '＋ 新增定時');
+    add.type = 'button';
+    add.addEventListener('click', () => openScheduleForm(null));
+    actions.appendChild(close);
+    actions.appendChild(add);
+    modal.appendChild(actions);
+    openModal(modal);
+  }
+
+  function openSchedules() {
+    if (!state.room) return;
+    state.modalCleanup = null;
+    renderSchedulesModal();
+  }
+
+  function openScheduleForm(existing) {
+    const room = state.room;
+    if (!room) return;
+    state.modalCleanup = null;
+    const isNew = !existing;
+    const s = existing || {
+      prompt: room.kind === 'group' ? '@all ' : '', name: '',
+      schedule_type: 'daily', time_hhmm: '09:00', weekdays: [1, 2, 3, 4, 5],
+      interval_minutes: 60, enabled: true,
+    };
+    const modal = el('div');
+    modal.appendChild(el('h3', '', isNew ? '新增定時討論' : '編輯定時討論'));
+    modal.appendChild(el('p', 'sub', '時間到就把內容送進聊天室，AI 依這個聊天室原本的規則回覆。'));
+    const form = el('div', 'form-grid');
+
+    const promptField = el('label', 'field');
+    promptField.appendChild(el('span', '', '送進聊天室的內容'));
+    const promptArea = el('textarea', 'sched-prompt-input');
+    promptArea.rows = 3;
+    promptArea.value = s.prompt || '';
+    promptArea.placeholder = room.kind === 'group' ? '@all 討論今天重點' : '例如：整理今天要做的三件事';
+    promptField.appendChild(promptArea);
+    promptField.appendChild(el('p', 'form-note', room.kind === 'group'
+      ? '群組要用 @all 或 @成員，否則沒有人會回覆。'
+      : '這一句會以你的身分送進對話。'));
+    form.appendChild(promptField);
+
+    form.appendChild(field('名稱（選填）', inputEl('sched-name-input', s.name || '',
+      { maxlength: 60, placeholder: '例如：盤前討論' })));
+
+    const typeField = el('label', 'field');
+    typeField.appendChild(el('span', '', '重複方式'));
+    const typeSel = el('select', 'sched-type');
+    [['daily', '每天'], ['weekdays', '週一到週五'], ['weekly', '每週指定日'],
+     ['interval', '每隔幾分鐘']].forEach(([v, label]) => {
+      const o = el('option', '', label);
+      o.value = v;
+      if ((s.schedule_type || 'daily') === v) o.selected = true;
+      typeSel.appendChild(o);
+    });
+    typeField.appendChild(typeSel);
+    form.appendChild(typeField);
+
+    const timeField = el('label', 'field');
+    timeField.appendChild(el('span', '', '時間'));
+    const timeInput = el('input', 'sched-time');
+    timeInput.type = 'time';
+    timeInput.value = s.time_hhmm || '09:00';
+    timeField.appendChild(timeInput);
+    form.appendChild(timeField);
+
+    const weekField = el('div', 'field');
+    weekField.appendChild(el('span', '', '星期'));
+    const weekWrap = el('div', 'sched-weekdays');
+    const dayBoxes = [];
+    ['一', '二', '三', '四', '五', '六', '日'].forEach((label, i) => {
+      const day = i + 1;
+      const lab = el('label');
+      const cb = el('input');
+      cb.type = 'checkbox';
+      cb.value = String(day);
+      cb.checked = (s.weekdays || []).includes(day);
+      lab.appendChild(cb);
+      lab.appendChild(el('span', '', label));
+      dayBoxes.push(cb);
+      weekWrap.appendChild(lab);
+    });
+    weekField.appendChild(weekWrap);
+    form.appendChild(weekField);
+
+    const intervalField = el('label', 'field');
+    intervalField.appendChild(el('span', '', '間隔（分鐘）'));
+    const intervalInput = el('input', 'sched-interval');
+    intervalInput.type = 'number';
+    intervalInput.min = '1';
+    intervalInput.max = '1440';
+    intervalInput.inputMode = 'numeric';
+    intervalInput.value = String(s.interval_minutes || 60);
+    intervalField.appendChild(intervalInput);
+    form.appendChild(intervalField);
+
+    const enabledField = el('label', 'radio-item');
+    const enabledCb = el('input');
+    enabledCb.type = 'checkbox';
+    enabledCb.classList.add('sched-enabled');
+    enabledCb.checked = s.enabled !== false;
+    enabledField.appendChild(enabledCb);
+    const enabledText = el('div');
+    enabledText.appendChild(el('div', 'label', '啟用這個排程'));
+    enabledText.appendChild(el('div', 'desc', '停用後時間到不會送訊息，排程會留著。'));
+    enabledField.appendChild(enabledText);
+    form.appendChild(enabledField);
+    modal.appendChild(form);
+
+    function syncType() {
+      const t = typeSel.value;
+      timeField.classList.toggle('hidden', t === 'interval');
+      weekField.classList.toggle('hidden', t !== 'weekly');
+      intervalField.classList.toggle('hidden', t !== 'interval');
+    }
+    typeSel.addEventListener('change', syncType);
+    syncType();
+
+    const actions = el('div', 'form-actions');
+    const back = el('button', 'btn ghost', '取消');
+    back.type = 'button';
+    back.addEventListener('click', () => renderSchedulesModal());
+    const save = el('button', 'btn primary', isNew ? '新增' : '儲存');
+    save.type = 'button';
+    save.addEventListener('click', async () => {
+      const payload = {
+        prompt: promptArea.value.trim(),
+        name: (modal.querySelector('.sched-name-input').value || '').trim(),
+        schedule_type: typeSel.value,
+        time_hhmm: timeInput.value || '09:00',
+        weekdays: dayBoxes.filter((cb) => cb.checked).map((cb) => Number(cb.value)),
+        interval_minutes: Number(intervalInput.value || 60),
+        enabled: enabledCb.checked,
+      };
+      if (!payload.prompt) return toast('請輸入內容');
+      if (payload.schedule_type === 'weekly' && !payload.weekdays.length) return toast('請選至少一天');
+      save.disabled = true;
+      try {
+        if (isNew) {
+          await api(`/api/rooms/${room.id}/schedules`, { method: 'POST', body: payload, silent: true });
+          toast('已新增定時討論');
+        } else {
+          await api(`/api/schedules/${existing.id}`, { method: 'PATCH', body: payload, silent: true });
+          toast('已儲存');
+        }
+        await renderSchedulesModal();
+        await refreshScheduleBadge();
+      } catch (err) {
+        toast((err.message || '儲存失敗').slice(0, 45), 5000);
+      } finally {
+        save.disabled = false;
+      }
+    });
+    actions.appendChild(back);
+    actions.appendChild(save);
+    modal.appendChild(actions);
+    openModal(modal);
+    setTimeout(() => promptArea.focus(), 30);
+  }
+
   /* ---------------- modal plumbing ---------------- */
   function openModal(node) {
     const wrap = $('#modal');
@@ -1711,6 +2006,7 @@
   $('#btn-add-bot').addEventListener('click', () => openBotModal(null));
   $('#btn-back').addEventListener('click', closeChatOnMobile);
   $('#btn-room-menu').addEventListener('click', openRoomMenu);
+  $('#btn-schedule').addEventListener('click', openSchedules);
   $('#chat-title-btn').addEventListener('click', openRoomMenu);
   $('#room-search').addEventListener('input', renderRoomList);
   $('#btn-status').addEventListener('click', openSettings);

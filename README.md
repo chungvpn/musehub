@@ -13,6 +13,8 @@ password-protected, cookies and API keys encrypted at rest in a single SQLite fi
 用 `@點名` 指定誰回話。
 
 - 手機優先的網頁介面，iPhone 可「加入主畫面」當 App（PWA）
+- **⏰ 定時討論**：一句話＋時間表（每天／週一到週五／每週指定日／每隔 N 分鐘），
+  時間到自動以你的身分送進聊天室，回覆照這個聊天室原本的規則走
 - **圖片與檔案**：📎 上傳、貼上剪貼簿圖片、氣泡內看圖／播影片、下載附件；
   AI 產生的圖片／影片也會自動存回 MuseHub 顯示
 - 桌機雙欄配置、深／淺色自動切換
@@ -210,6 +212,28 @@ v1.4.2 起會等 muse.ai 真正載入完成才填寫與送出（muse.ai 是即�
 - Muse 產生的圖片／影片會在文字回覆後約 20 秒單獨出現；MuseHub 會在背景輪詢歷史、
   透過 Noise 通道 `GET /media/raw/...` 抓回來存成附件，並即時更新氣泡。
 
+### 定時討論（⏰）
+
+聊天室標頭右邊的 **⏰** 可以幫這個對話排「時間到就自動說話」。時間一到，MuseHub 會把
+你寫的那句話**以你的身分**送進聊天室，之後的回覆流程跟手動送出完全一樣（`@all`、
+自動討論 2 輪、歷史、即時推播都相同），所以排程不必另外設定誰回話。
+
+- **＋ 新增定時** → 寫內容（群組要打 `@all` 或 `@成員`，不然沒有成員會回）→ 選重複方式：
+  **每天**、**週一到週五**、**每週指定日**、**每隔幾分鐘** → 存。名稱選填，
+  會顯示在清單那一列。
+- 每一列都有 **▶（立即執行一次）**、**暫停／啟用**、**編輯**、**刪除**。▶ 只是測試，
+  不會改下次時間、也不計次數，可以設定完先試一次。
+- 標頭 ⏰ 右上角的小藍點＝這個聊天室有啟用中的排程；每一列會顯示**下次**與**上次**的結果，
+  失敗的短原因直接寫在列上（≤ 45 字），完整錯誤在 `data/musehub.log`。
+- 時間以 **UTC+8（台北／上海）** 計算（`timezone` 可用 `Asia/Shanghai`、`Asia/Taipei`、
+  `Asia/Tokyo`、`Asia/Seoul`、`UTC`）。排程存在 `data/musehub.db` 的 `scheduled_tasks` 表，
+  重開程式照樣有效。
+- **不會重複觸發**：每個時段只會被搶下一次（SQLite 條件式 `UPDATE`），重開程式、
+  同一台電腦開兩個視窗都不會送兩次。程式關著期間錯過的時間，只有晚 **15 分鐘**內
+  會補送一次，更久的直接跳到下一個時段（`HUB_SCHEDULE_GRACE` 可改），
+  不會一開機就把早上的問題補問五次。
+- 刪掉聊天室，它的排程也一起消失。
+
 ### iPhone 加入主畫面
 Safari 開你的 MuseHub 網址（例如 `https://musehub.example.com`）→ 分享 → **加入主畫面**。
 之後從主畫面開啟就是全螢幕 App（有離線殼層，登入狀態會保留）。
@@ -264,6 +288,8 @@ Safari 開你的 MuseHub 網址（例如 `https://musehub.example.com`）→ 分
 | `HUB_DATA_DIR` | `<exe 旁的 data>` | 桌面版資料夾（資料庫、上傳檔）；也可用 `--data-dir` |
 | `HUB_ENV_FILE` | `<exe 旁的 .env>` | 桌面版讀寫的設定檔位置 |
 | `HUB_COOKIE_SECURE` | 依請求 | `1` 強制 session cookie 加 `Secure`；留空＝HTTPS 請求才加，區網 `http://192.168.x.x` 才登得進去 |
+| `HUB_SCHEDULE_TICK` | `20` | 定時討論每隔幾秒檢查一次有沒有到點 |
+| `HUB_SCHEDULE_GRACE` | `15` | 錯過幾分鐘內還會補跑一次；更久的直接跳到下一個時段，不會補問一輪 |
 
 ---
 
@@ -351,6 +377,9 @@ Email 自動登入（以假 Playwright 驗證兩階段、驗證碼／密碼、�
 避免 1.2.0 把 `async_playwright` 函式本身當成 factory 而全部回 503）、
 手機輸入列的排版契約（自動討論膠囊獨自一排、輸入框／停止／送出同一排不換行、
 獨立 `@all` 按鈕已移除但 `@` 選單仍保留全員討論）、
+定時討論（每天／週一到週五／每週指定日／每隔 N 分鐘的 `next_run_at` 計算、UTC+8
+時區換算、CRUD 與驗證、到點觸發走在原本的 Hub 流程上、同一時段只觸發一次、
+錯過時段只略過不補、錯誤回寫成短訊息、lifespan 真的把背景迴圈跑起來）、
 以及啟動 uvicorn 的即時伺服器煙霧測試。
 桌面版另有：區網 HTTP 下 session cookie 不加 `Secure`（https 時加、`HUB_COOKIE_SECURE`
 可強制）、`sys.frozen` 時 `app/static` 與 `data/` 的路徑解析、零設定 `.env` 產生、
@@ -363,6 +392,7 @@ app/
   main.py            FastAPI 路由（登入、bot/room CRUD、SSE）
   paths.py           原始碼／PyInstaller 共用：static 與 data/ 的路徑解析
   hub.py             群組調度、提示組裝、事件匯流排
+  scheduler.py       定時討論：時間計算、到點觸發、補跑與去重
   db.py              SQLite schema 與存取
   security.py        密碼、session cookie、加密
   muse/protocol.py   Muse Noise 通道（HTTPS bootstrap → WebSocket → protobuf）
