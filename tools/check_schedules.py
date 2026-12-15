@@ -1,14 +1,17 @@
-"""Manual check for v1.4.4: 定時討論 (scheduled discussions) in a real browser.
+"""Manual check for v1.4.5: 定時討論 (scheduled discussions) in a real browser.
 
 Runs a real MuseHub server plus a real Chromium (Playwright) and walks the
 whole user-visible flow in a group room with two demo bots:
 
 1. ⏰ 打開「定時討論」→ 空清單；
-2. 新增一個每天 09:00 的排程 → 清單出現「每天 09:00」與下次時間；
-3. 按 ▶ 立即執行 → 內容送進聊天室、兩個機器人各回一次（SSE 即時送達）；
-4. 暫停再啟用 → 徽章、⏰ 小圓點跟著變；
-5. 編輯成「每隔 30 分鐘」→ 摘要跟著變；
-6. 刪除 → 清單回到空。
+2. 新增一個每天 09:00 的排程，有效區間 08:00–10:00、2027/1/5–2027/1/9
+   → 清單出現「每天 09:00（08:00–10:00・2027/1/5–2027/1/9）」與下次時間；
+3. 日期反過來（結束早於開始）→ 一行短提示，不會存進去；
+4. 按 ▶ 立即執行 → 內容送進聊天室、兩個機器人各回一次（SSE 即時送達）；
+5. 暫停再啟用 → 徽章、⏰ 小圓點跟著變；
+6. 編輯成「每隔 30 分鐘」＋時段 09:00–13:30 → 摘要變成
+   「每 30 分鐘（09:00–13:30・2027/1/5–2027/1/9）」；
+7. 刪除 → 清單回到空。
 
     PLAYWRIGHT_BROWSERS_PATH=... python3 tools/check_schedules.py
 
@@ -35,6 +38,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PASSWORD = "sched-check-pin"
 SHOTS = Path(os.getenv("SCHEDULE_CHECK_SHOTS") or (ROOT / "out" / "schedules-check"))
 PROMPT = "@all 討論今天重點"
+WIN_START, WIN_END = "08:00", "10:00"
+DATE_FROM, DATE_TO = "2027-01-05", "2027-01-09"
 
 
 def log(msg):
@@ -111,22 +116,40 @@ def run(viewport, label):
             failures.append("the empty state is missing on a fresh room")
         shot(page, f"{label}-1-empty")
 
-        # 2. 新增
+        # 2. 新增（含有效區間：每日時段＋日期區間）
         page.click("#modal .btn.primary")
         page.wait_for_selector("#modal .sched-prompt-input", timeout=5000)
         page.fill("#modal .sched-prompt-input", PROMPT)
         page.fill("#modal .sched-name-input", "盤前討論")
         page.select_option("#modal .sched-type", "daily")
         page.fill("#modal .sched-time", "09:00")
+        if page.locator("#modal .sched-win-start").count() != 1:
+            failures.append("the 每日時段 inputs are missing")
+        if page.locator("#modal .sched-start-date").count() != 1:
+            failures.append("the 日期區間 inputs are missing")
+        page.fill("#modal .sched-win-start", WIN_START)
+        page.fill("#modal .sched-win-end", WIN_END)
+        page.fill("#modal .sched-start-date", DATE_FROM)
+        page.fill("#modal .sched-end-date", DATE_TO)
         shot(page, f"{label}-2-form")
+        # 3. 日期反過來要先被擋住（一行短提示，不存）
+        page.fill("#modal .sched-end-date", "2027-01-01")
         page.click("#modal .form-actions .btn.primary")
         if not wait_until(page, lambda: page.locator(
-                "#modal .sched-title", has_text="每天 09:00").count() == 1):
-            failures.append("the new schedule does not read 每天 09:00")
+                "#toast", has_text="結束日期不可早於開始日期").count() == 1):
+            failures.append("an inverted date range was not refused")
+        shot(page, f"{label}-2b-bad-dates")
+        page.fill("#modal .sched-end-date", DATE_TO)
+        page.click("#modal .form-actions .btn.primary")
+        wanted = f"每天 09:00（{WIN_START}–{WIN_END}・2027/1/5–2027/1/9）"
+        if not wait_until(page, lambda: page.locator(
+                "#modal .sched-title", has_text=wanted).count() == 1):
+            failures.append(f"the new schedule does not read {wanted}")
         if not page.locator("#modal .sched-prompt", has_text=PROMPT).count():
             failures.append("the prompt is not shown in the list")
         if not page.locator("#modal .sched-meta", has_text="下次").count():
             failures.append("the next run time is not shown")
+        log(f"[{label}] 清單：{page.locator('#modal .sched-title').inner_text()}")
         shot(page, f"{label}-3-list")
 
         # 3. 立即執行
@@ -152,16 +175,56 @@ def run(viewport, label):
             failures.append("啟用 did not stick")
         shot(page, f"{label}-5-toggled")
 
-        # 5. 編輯成 interval
+        # 5. 編輯成 interval（時段換成 09:00–13:30，跨夜另測）
         page.click("#modal .sched-acts .btn:nth-child(3)")
         page.wait_for_selector("#modal .sched-type", timeout=5000)
+        if page.input_value("#modal .sched-win-start") != WIN_START:
+            failures.append("editing did not keep the 每日時段")
+        if page.input_value("#modal .sched-end-date") != DATE_TO:
+            failures.append("editing did not keep the 日期區間")
         page.select_option("#modal .sched-type", "interval")
         page.fill("#modal .sched-interval", "30")
+        page.fill("#modal .sched-win-start", "09:00")
+        page.fill("#modal .sched-win-end", "13:30")
+        shot(page, f"{label}-6a-form-interval")
+        page.click("#modal .form-actions .btn.primary")
+        wanted = "每 30 分鐘（09:00–13:30・2027/1/5–2027/1/9）"
+        if not wait_until(page, lambda: page.locator(
+                "#modal .sched-title", has_text=wanted).count() == 1):
+            failures.append("editing to 每 30 分鐘 with a window did not stick")
+        log(f"[{label}] 清單：{page.locator('#modal .sched-title').inner_text()}")
+        shot(page, f"{label}-6-interval")
+
+        # 5b. 跨夜時段也存得起來
+        page.click("#modal .sched-acts .btn:nth-child(3)")
+        page.wait_for_selector("#modal .sched-type", timeout=5000)
+        page.fill("#modal .sched-win-start", "21:30")
+        page.fill("#modal .sched-win-end", "04:00")
         page.click("#modal .form-actions .btn.primary")
         if not wait_until(page, lambda: page.locator(
-                "#modal .sched-title", has_text="每 30 分鐘").count() == 1):
-            failures.append("editing to 每隔 30 分鐘 did not stick")
-        shot(page, f"{label}-6-interval")
+                "#modal .sched-title", has_text="21:30–04:00").count() == 1):
+            failures.append("an overnight window did not stick")
+        shot(page, f"{label}-6b-overnight")
+
+        # 5c. 過了結束日期的排程：清單上以「已結束」呈現，不再有下次時間
+        browser_api = STATE[2]
+        expired = browser_api.call("POST", f"/api/rooms/{STATE[3]['id']}/schedules", {
+            "prompt": "@all 早就結束", "name": "過期", "schedule_type": "daily",
+            "time_hhmm": "09:00", "end_date": "2020-01-01"})["schedule"]
+        page.click("#modal .form-actions .btn.ghost")  # 關閉
+        page.click("#btn-schedule")
+        page.wait_for_selector("#modal .sched-list", timeout=5000)
+        if not wait_until(page, lambda: page.locator(
+                "#modal .sched-badge", has_text="已結束").count() == 1):
+            failures.append("an expired schedule does not read 已結束")
+        if not page.locator("#modal .sched-meta", has_text="已超過截止日期").count():
+            failures.append("an expired schedule does not say why it finished")
+        shot(page, f"{label}-6c-expired")
+        # 清掉，讓後面「刪除」仍然回到空清單
+        browser_api.call("DELETE", f"/api/schedules/{expired['id']}")
+        page.click("#modal .form-actions .btn.ghost")
+        page.click("#btn-schedule")
+        page.wait_for_selector("#modal .sched-row", timeout=5000)
 
         # 6. 刪除
         page.once("dialog", lambda d: d.accept())

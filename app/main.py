@@ -31,7 +31,7 @@ BASE_DIR = Path(__file__).resolve().parent
 # Frozen (.exe) builds keep the front-end under sys._MEIPASS/app/static; both
 # layouts resolve through app/paths.py.
 STATIC_DIR = static_dir()
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 
 
 def _client_ip(request: Request) -> str:
@@ -201,7 +201,7 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
         login_session_id: str = Field(default="", max_length=64)
 
     class ScheduleIn(BaseModel):
-        """定時討論：一句內容＋一張時間表。"""
+        """定時討論：一句內容＋一張時間表（可選有效區間）。"""
         prompt: str = Field(default="", max_length=4000)
         name: str = Field(default="", max_length=60)
         schedule_type: str = "daily"
@@ -209,6 +209,10 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
         weekdays: list[int] = Field(default_factory=list, max_length=7)
         interval_minutes: int = 60
         timezone: str = Field(default=DEFAULT_TIMEZONE, max_length=40)
+        window_start_hhmm: str = Field(default="", max_length=5)
+        window_end_hhmm: str = Field(default="", max_length=5)
+        start_date: str = Field(default="", max_length=10)
+        end_date: str = Field(default="", max_length=10)
         enabled: bool = True
 
     class SchedulePatch(BaseModel):
@@ -219,6 +223,10 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
         weekdays: list[int] | None = Field(default=None, max_length=7)
         interval_minutes: int | None = None
         timezone: str | None = Field(default=None, max_length=40)
+        window_start_hhmm: str | None = Field(default=None, max_length=5)
+        window_end_hhmm: str | None = Field(default=None, max_length=5)
+        start_date: str | None = Field(default=None, max_length=10)
+        end_date: str | None = Field(default=None, max_length=10)
         enabled: bool | None = None
 
     # -- public routes -----------------------------------------------------
@@ -621,14 +629,27 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
     def _publish_schedules(room_id: str) -> None:
         bus.publish("schedules.changed", {"room_id": room_id})
 
-    def _next_run_text(fields: dict, after=None) -> str:
-        return to_iso(compute_next_run(
+    def _next_run_text(fields: dict, after=None) -> str | None:
+        """下一次時間；``None`` 代表有效區間已經結束（不會再有下一次）。"""
+        upcoming = compute_next_run(
             schedule_type=fields["schedule_type"], time_hhmm=fields["time_hhmm"],
             weekdays=fields["weekdays"], interval_minutes=fields["interval_minutes"],
-            timezone_name=fields["timezone"], after=after))
+            timezone_name=fields["timezone"],
+            window_start_hhmm=fields.get("window_start_hhmm"),
+            window_end_hhmm=fields.get("window_end_hhmm"),
+            start_date=fields.get("start_date"), end_date=fields.get("end_date"),
+            after=after)
+        return to_iso(upcoming) if upcoming else None
 
     def _schedule_now() -> datetime:
         return datetime.now(timezone.utc)
+
+    def _settle_expired(row: dict | None, enabled: bool, next_run: str | None) -> dict | None:
+        """有效區間已經過去的排程不留成「啟用但永遠不會跑」。"""
+        if not row or not enabled or next_run:
+            return row
+        return db.update_schedule(row["id"], enabled=False, next_run_at=None,
+                                  last_status="expired", last_error="")
 
     @app.get("/api/rooms/{room_id}/schedules")
     async def list_schedules(room_id: str, _: None = Depends(require_auth)):
@@ -655,7 +676,11 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
             schedule_type=fields["schedule_type"], time_hhmm=fields["time_hhmm"],
             weekdays=fields["weekdays"], interval_minutes=fields["interval_minutes"],
             timezone_name=fields["timezone"], enabled=fields["enabled"],
-            next_run_at=next_run)
+            next_run_at=next_run,
+            window_start_hhmm=fields["window_start_hhmm"],
+            window_end_hhmm=fields["window_end_hhmm"],
+            start_date=fields["start_date"], end_date=fields["end_date"])
+        row = _settle_expired(row, fields["enabled"], next_run)
         _publish_schedules(room_id)
         return {"schedule": row}
 
@@ -673,7 +698,8 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         changed_timing = any(k in provided for k in
                             ("schedule_type", "time_hhmm", "weekdays",
-                             "interval_minutes", "timezone"))
+                             "interval_minutes", "timezone", "window_start_hhmm",
+                             "window_end_hhmm", "start_date", "end_date"))
         was_enabled = bool(existing["enabled"])
         next_run = existing.get("next_run_at")
         if not fields["enabled"]:
@@ -681,6 +707,7 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
         elif changed_timing or not was_enabled or not next_run:
             next_run = _next_run_text(fields, _schedule_now())
         row = db.update_schedule(schedule_id, next_run_at=next_run, **fields)
+        row = _settle_expired(row, fields["enabled"], next_run)
         _publish_schedules(existing["room_id"])
         return {"schedule": row}
 

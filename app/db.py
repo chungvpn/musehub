@@ -10,7 +10,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-from .scheduler import DEFAULT_TIMEZONE, describe_schedule, normalise_weekdays
+from .scheduler import (DEFAULT_TIMEZONE, describe_schedule, is_expired,
+                        normalise_weekdays)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS bots (
@@ -104,6 +105,10 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
     weekdays TEXT NOT NULL DEFAULT '[]',
     interval_minutes INTEGER NOT NULL DEFAULT 60,
     timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    window_start_hhmm TEXT,
+    window_end_hhmm TEXT,
+    start_date TEXT,
+    end_date TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     last_run_at TEXT,
     next_run_at TEXT,
@@ -160,6 +165,12 @@ class Database:
         if "attachments_json" not in cols:
             self._conn.execute(
                 "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
+        # 1.4.5：定時討論多了「有效區間」（每日時段／日期區間），全部可為 NULL，
+        # 舊資料庫留空就是「不限」，行為跟 1.4.4 完全一樣。
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(scheduled_tasks)")}
+        for column in ("window_start_hhmm", "window_end_hhmm", "start_date", "end_date"):
+            if column not in cols:
+                self._conn.execute(f"ALTER TABLE scheduled_tasks ADD COLUMN {column} TEXT")
         # Indexes for the attachment table are cheap and idempotent.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_attachments_kind"
                            " ON attachments(kind)")
@@ -503,6 +514,9 @@ class Database:
             s["weekdays"] = []
         s["interval_minutes"] = int(s.get("interval_minutes") or 0)
         s["run_count"] = int(s.get("run_count") or 0)
+        for key in ("window_start_hhmm", "window_end_hhmm", "start_date", "end_date"):
+            s[key] = (s.get(key) or None)
+        s["expired"] = is_expired(s)
         s["summary"] = describe_schedule(s)
         return s
 
@@ -528,24 +542,31 @@ class Database:
                         schedule_type: str = "daily", time_hhmm: str = "09:00",
                         weekdays=(), interval_minutes: int = 60,
                         timezone_name: str = DEFAULT_TIMEZONE, enabled: bool = True,
-                        next_run_at: str | None = None) -> dict:
+                        next_run_at: str | None = None,
+                        window_start_hhmm: str | None = None,
+                        window_end_hhmm: str | None = None,
+                        start_date: str | None = None,
+                        end_date: str | None = None) -> dict:
         sid = uuid.uuid4().hex
         ts = now_iso()
         self._write(
             "INSERT INTO scheduled_tasks (id, room_id, name, prompt, schedule_type,"
-            " time_hhmm, weekdays, interval_minutes, timezone, enabled, next_run_at,"
+            " time_hhmm, weekdays, interval_minutes, timezone, window_start_hhmm,"
+            " window_end_hhmm, start_date, end_date, enabled, next_run_at,"
             " last_status, last_error, run_count, created_at, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (sid, room_id, name, prompt, schedule_type, time_hhmm,
              json.dumps(normalise_weekdays(weekdays)), int(interval_minutes),
-             timezone_name, 1 if enabled else 0,
+             timezone_name, window_start_hhmm, window_end_hhmm, start_date, end_date,
+             1 if enabled else 0,
              next_run_at if enabled else None, "", "", 0, ts, ts))
         return self.get_schedule(sid)  # type: ignore[return-value]
 
     def update_schedule(self, schedule_id: str, **fields) -> dict | None:
         allowed = {"prompt", "name", "schedule_type", "time_hhmm", "weekdays",
                    "interval_minutes", "timezone", "enabled", "next_run_at",
-                   "last_run_at", "last_status", "last_error", "run_count"}
+                   "last_run_at", "last_status", "last_error", "run_count",
+                   "window_start_hhmm", "window_end_hhmm", "start_date", "end_date"}
         sets, args = ["updated_at = ?"], [now_iso()]
         for key, value in fields.items():
             if key not in allowed:
@@ -570,7 +591,7 @@ class Database:
         return [self._schedule(r) for r in rows]
 
     def claim_schedule(self, schedule_id: str, expected_next: str | None,
-                       next_run_at: str, now_text: str) -> bool:
+                       next_run_at: str | None, now_text: str) -> bool:
         """原子地搶下這一次執行；已經被別人推進時間就回 False。"""
         with self._lock:
             cur = self._conn.execute(

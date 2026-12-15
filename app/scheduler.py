@@ -16,6 +16,14 @@ Two rules keep the timetable honest:
   15); older ones are skipped and only their next slot is scheduled. Waking up
   in the evening must not replay the morning's 盤前 question five times.
 
+A schedule may also carry an **optional valid window**: a time-of-day range
+(``window_start_hhmm`` / ``window_end_hhmm``, which may run overnight, e.g.
+21:30–04:00) and a date range (``start_date`` / ``end_date``, ``YYYY-MM-DD``).
+Both are blank by default, which means "no restriction" and keeps every 1.4.4
+row behaving exactly as before. Past ``end_date`` there is no next slot at all:
+``compute_next_run`` returns ``None`` and the scheduler puts the row to rest
+instead of firing forever.
+
 Times are stored in UTC (``...Z``, like every other timestamp in the database)
 and computed in the schedule's own timezone with a fixed UTC offset. Fixed
 offsets on purpose: ``zoneinfo`` needs the ``tzdata`` package on Windows, which
@@ -30,7 +38,7 @@ import asyncio
 import json
 import logging
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 log = logging.getLogger("musehub.scheduler")
 
@@ -59,6 +67,14 @@ MSG_BAD_WEEKDAYS = "星期需為 1-7（週一為 1）"
 MSG_NO_WEEKDAY = "請選擇至少一天"
 MSG_BAD_INTERVAL = "間隔需為 1-1440 分鐘"
 MSG_BAD_TIMEZONE = "不支援的時區"
+MSG_BAD_DATE = "日期格式需為 YYYY-MM-DD"
+MSG_BAD_DATE_ORDER = "結束日期不可早於開始日期"
+MSG_BAD_WINDOW = "開始與結束時間不可相同"
+MSG_TIME_OUTSIDE_WINDOW = "時間需在有效時段內"
+
+#: A schedule that has an end date keeps at most this many days of look-ahead
+#: when the daily window makes a day unusable; nothing legitimate needs more.
+_DAY_SCAN_LIMIT = 8
 
 
 class ScheduleError(RuntimeError):
@@ -105,6 +121,66 @@ def parse_hhmm(value) -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
+def parse_date(value) -> date | None:
+    """``"2026-12-15"`` → ``date``; blank → ``None``; anything else → error."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    match = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", text)
+    if not match:
+        raise ValueError(MSG_BAD_DATE)
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError as exc:  # 2026-02-30 and friends
+        raise ValueError(MSG_BAD_DATE) from exc
+
+
+def date_text(value: date | None) -> str | None:
+    return value.isoformat() if value else None
+
+
+def minutes_of(hhmm) -> int:
+    hour, minute = parse_hhmm(hhmm)
+    return hour * 60 + minute
+
+
+def parse_window(window_start_hhmm=None, window_end_hhmm=None) -> tuple[int, int] | None:
+    """Daily time window as ``(start_minute, end_minute)``.
+
+    ``None`` means "any time of day". One blank side opens up to midnight, and
+    ``start > end`` is a window that runs overnight (21:30–04:00).
+    """
+    start_text = (window_start_hhmm or "").strip()
+    end_text = (window_end_hhmm or "").strip()
+    if not start_text and not end_text:
+        return None
+    start = minutes_of(start_text) if start_text else 0
+    end = minutes_of(end_text) if end_text else 24 * 60 - 1
+    if start_text and end_text and start == end:
+        raise ValueError(MSG_BAD_WINDOW)
+    return start, end
+
+
+def window_contains(window: tuple[int, int] | None, minute_of_day: int) -> bool:
+    if window is None:
+        return True
+    start, end = window
+    if start <= end:
+        return start <= minute_of_day <= end
+    return minute_of_day >= start or minute_of_day <= end  # overnight
+
+
+def window_bounds(window: tuple[int, int], day: date, tz: timezone) -> tuple[datetime, datetime]:
+    """The window that *opens* on ``day``: 09:00–13:30 today, or 21:30–04:00
+    tomorrow morning for an overnight window."""
+    start, end = window
+    opens = datetime.combine(day, time(start // 60, start % 60), tzinfo=tz)
+    end_day = day if start <= end else day + timedelta(days=1)
+    closes = datetime.combine(end_day, time(end // 60, end % 60), tzinfo=tz) + \
+        timedelta(seconds=59)
+    return opens, closes
+
+
 def normalise_weekdays(value) -> list[int]:
     """Accept ``[1,3,5]``, ``"1,3,5"`` or the JSON text stored in the row."""
     if value is None:
@@ -137,11 +213,29 @@ def normalise_weekdays(value) -> list[int]:
 def compute_next_run(*, schedule_type: str = "daily", time_hhmm: str = "09:00",
                      weekdays=(), interval_minutes: int = 60,
                      timezone_name: str | None = DEFAULT_TIMEZONE,
-                     after: datetime | None = None) -> datetime:
-    """First moment strictly after ``after`` that the rule matches (UTC)."""
+                     window_start_hhmm=None, window_end_hhmm=None,
+                     start_date=None, end_date=None,
+                     after: datetime | None = None) -> datetime | None:
+    """First moment strictly after ``after`` that the rule matches (UTC).
+
+    ``None`` means the schedule has no further slot — its ``end_date`` (or the
+    end of its window on that date) has already passed. Everything else is
+    unchanged from 1.4.4: a schedule without a window and without dates never
+    returns ``None``.
+    """
     now = (after or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if schedule_type not in SCHEDULE_TYPES:
         raise ValueError(MSG_BAD_TYPE)
+    tz = tz_for(timezone_name)
+    window = parse_window(window_start_hhmm, window_end_hhmm)
+    first_day = parse_date(start_date)
+    last_day = parse_date(end_date)
+    if first_day and last_day and last_day < first_day:
+        raise ValueError(MSG_BAD_DATE_ORDER)
+    local = now.astimezone(tz)
+    if last_day and local.date() > last_day:
+        return None
+
     if schedule_type == "interval":
         try:
             minutes = int(interval_minutes)
@@ -149,53 +243,185 @@ def compute_next_run(*, schedule_type: str = "daily", time_hhmm: str = "09:00",
             raise ValueError(MSG_BAD_INTERVAL) from exc
         if not 1 <= minutes <= 1440:
             raise ValueError(MSG_BAD_INTERVAL)
-        return now + timedelta(minutes=minutes)
+        return _next_interval_run(now, local, tz, minutes, window, first_day, last_day)
 
     hour, minute = parse_hhmm(time_hhmm)
-    tz = tz_for(timezone_name)
     days = normalise_weekdays(weekdays)
     if schedule_type == "weekly" and not days:
         raise ValueError(MSG_NO_WEEKDAY)
 
-    local = now.astimezone(tz)
-    for offset in range(0, 9):  # a weekly rule never needs more than 8 days
-        day: date = (local + timedelta(days=offset)).date()
-        iso_day = day.isoweekday()
+    day = local.date()
+    if first_day and first_day > day:
+        day = first_day  # 開始日期還沒到：不要算出開始日期之前的時間
+    for offset in range(0, _DAY_SCAN_LIMIT):
+        candidate_day: date = day + timedelta(days=offset)
+        if last_day and candidate_day > last_day:
+            return None
+        iso_day = candidate_day.isoweekday()
         if schedule_type == "weekdays" and iso_day > 5:
             continue
         if schedule_type == "weekly" and iso_day not in days:
             continue
-        candidate = datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz)
+        nominal = datetime.combine(candidate_day, time(hour, minute), tzinfo=tz)
+        if window_contains(window, hour * 60 + minute):
+            candidate = nominal
+        else:
+            # 時間不在時段內（只有手改資料庫才會發生）：改在當天時段開始時跑。
+            assert window is not None
+            candidate = window_bounds(window, candidate_day, tz)[0]
         if candidate > local:
             return candidate.astimezone(timezone.utc)
-    raise ValueError(MSG_BAD_TYPE)
+    return None
+
+
+def _next_interval_run(now: datetime, local: datetime, tz: timezone, minutes: int,
+                       window: tuple[int, int] | None, first_day: date | None,
+                       last_day: date | None) -> datetime | None:
+    """間隔模式：沒有時段就從現在起算；有時段就在每個時段內照間隔往前走。"""
+    if window is None:
+        candidate = now + timedelta(minutes=minutes)
+        candidate_local = candidate.astimezone(tz)
+        if first_day and candidate_local.date() < first_day:
+            candidate = datetime.combine(first_day, time(0, 0), tzinfo=tz)
+            candidate = candidate.astimezone(timezone.utc)
+        if last_day:
+            closes = datetime.combine(last_day, time(23, 59, 59), tzinfo=tz)
+            if candidate.astimezone(tz) > closes:
+                return None
+        return candidate
+
+    day = local.date()
+    if window[0] > window[1] and day > date.min:
+        day -= timedelta(days=1)  # 跨夜時段：今天凌晨屬於昨晚開始的那一段
+    if first_day and first_day > day:
+        day = first_day
+    for offset in range(0, 400):
+        candidate_day = day + timedelta(days=offset)
+        if last_day and candidate_day > last_day:
+            return None
+        opens, closes = window_bounds(window, candidate_day, tz)
+        if closes <= local:
+            continue  # 這一段時段已經結束
+        if local < opens:
+            candidate = opens  # 還沒開始：時段一開始就跑第一次
+        else:
+            elapsed = int((local - opens).total_seconds() // 60)
+            steps = elapsed // minutes + 1
+            candidate = opens + timedelta(minutes=steps * minutes)
+        if candidate > closes:
+            continue  # 這一段時段放不下下一步，等下一段
+        if candidate > local:
+            return candidate.astimezone(timezone.utc)
+    return None
+
+
+def _short_date(value) -> str:
+    """``2026-12-15`` → ``12/15``（不同年份才帶年份）."""
+    try:
+        parsed = parse_date(value)
+    except ValueError:
+        return str(value or "").strip()
+    if not parsed:
+        return ""
+    if parsed.year == datetime.now(timezone.utc).year:
+        return f"{parsed.month}/{parsed.day}"
+    return f"{parsed.year}/{parsed.month}/{parsed.day}"
+
+
+def describe_window(schedule: dict) -> str:
+    """The optional restriction as one short parenthetical bit list."""
+    bits: list[str] = []
+    start = (schedule.get("window_start_hhmm") or "").strip()
+    end = (schedule.get("window_end_hhmm") or "").strip()
+    if start and end:
+        bits.append(f"{start}–{end}")
+    elif start:
+        bits.append(f"{start} 後")
+    elif end:
+        bits.append(f"{end} 前")
+    first_day = _short_date(schedule.get("start_date"))
+    last_day = _short_date(schedule.get("end_date"))
+    if first_day and last_day:
+        bits.append(f"{first_day}–{last_day}")
+    elif first_day:
+        bits.append(f"{first_day} 起")
+    elif last_day:
+        bits.append(f"至 {last_day}")
+    return "・".join(bits)
 
 
 def describe_schedule(schedule: dict) -> str:
-    """One short human line: 每天 09:00 / 週一至週五 09:00 / 每 30 分鐘."""
+    """One short human line: 每天 09:00 / 每 30 分鐘（09:00–13:30）."""
     kind = schedule.get("schedule_type") or "daily"
     if kind == "interval":
         try:
             minutes = int(schedule.get("interval_minutes") or 0)
         except (TypeError, ValueError):
             minutes = 0
-        if minutes and minutes % 60 == 0:
-            return f"每 {minutes // 60} 小時"
-        return f"每 {minutes} 分鐘" if minutes else "間隔未設定"
-    hhmm = (schedule.get("time_hhmm") or "09:00").strip()
-    if kind == "weekdays":
-        return f"週一至週五 {hhmm}"
-    if kind == "weekly":
-        try:
-            days = normalise_weekdays(schedule.get("weekdays"))
-        except ValueError:
-            days = []
-        if not days:
-            return f"每週 {hhmm}"
-        if days == [1, 2, 3, 4, 5]:
-            return f"週一至週五 {hhmm}"
-        return "每週" + "、".join(WEEKDAY_NAMES[d] for d in days) + f" {hhmm}"
-    return f"每天 {hhmm}"
+        if not minutes:
+            base = "間隔未設定"
+        elif minutes % 60 == 0:
+            base = f"每 {minutes // 60} 小時"
+        else:
+            base = f"每 {minutes} 分鐘"
+    else:
+        hhmm = (schedule.get("time_hhmm") or "09:00").strip()
+        if kind == "weekdays":
+            base = f"週一至週五 {hhmm}"
+        elif kind == "weekly":
+            try:
+                days = normalise_weekdays(schedule.get("weekdays"))
+            except ValueError:
+                days = []
+            if not days:
+                base = f"每週 {hhmm}"
+            elif days == [1, 2, 3, 4, 5]:
+                base = f"週一至週五 {hhmm}"
+            else:
+                base = "每週" + "、".join(WEEKDAY_NAMES[d] for d in days) + f" {hhmm}"
+        else:
+            base = f"每天 {hhmm}"
+    window = describe_window(schedule)
+    return f"{base}（{window}）" if window else base
+
+
+def is_expired(schedule: dict, *, now: datetime | None = None) -> bool:
+    """True once ``end_date`` is behind us — the UI shows 已結束, the row is off."""
+    try:
+        last_day = parse_date(schedule.get("end_date"))
+        tz = tz_for(schedule.get("timezone"))
+    except ValueError:
+        return False
+    if not last_day:
+        return False
+    today = (now or datetime.now(timezone.utc)).astimezone(tz).date()
+    return today > last_day
+
+
+def slot_is_allowed(schedule: dict, moment: datetime | None) -> bool:
+    """Is ``moment`` itself inside the schedule's valid window and dates?
+
+    Used when the timetable has no *next* slot left: the due one still gets to
+    run only if it was a legitimate slot to begin with. A row whose end date is
+    long gone must go quiet without firing once more.
+    """
+    if moment is None:
+        return False
+    try:
+        tz = tz_for(schedule.get("timezone"))
+        window = parse_window(schedule.get("window_start_hhmm"),
+                             schedule.get("window_end_hhmm"))
+        first_day = parse_date(schedule.get("start_date"))
+        last_day = parse_date(schedule.get("end_date"))
+    except ValueError:
+        return False
+    local = moment.astimezone(tz)
+    day = local.date()
+    if first_day and day < first_day:
+        return False
+    if last_day and day > last_day:
+        return False
+    return window_contains(window, local.hour * 60 + local.minute)
 
 
 def build_schedule_fields(payload: dict, base: dict | None = None) -> dict:
@@ -212,6 +438,10 @@ def build_schedule_fields(payload: dict, base: dict | None = None) -> dict:
         "weekdays": [],
         "interval_minutes": 60,
         "timezone": DEFAULT_TIMEZONE,
+        "window_start_hhmm": "",
+        "window_end_hhmm": "",
+        "start_date": "",
+        "end_date": "",
         "enabled": True,
     }
     if base:
@@ -219,7 +449,8 @@ def build_schedule_fields(payload: dict, base: dict | None = None) -> dict:
             if key in base:
                 fields[key] = base[key]
 
-    for key in ("prompt", "name", "schedule_type", "time_hhmm", "timezone"):
+    for key in ("prompt", "name", "schedule_type", "time_hhmm", "timezone",
+                "window_start_hhmm", "window_end_hhmm", "start_date", "end_date"):
         if key in payload and payload[key] is not None:
             fields[key] = str(payload[key]).strip()
     if payload.get("weekdays") is not None:
@@ -250,7 +481,33 @@ def build_schedule_fields(payload: dict, base: dict | None = None) -> dict:
         parse_hhmm(fields["time_hhmm"])  # raises for a broken time
         if fields["schedule_type"] == "weekly" and not fields["weekdays"]:
             raise ValueError(MSG_NO_WEEKDAY)
+    _validate_window(fields)
     return fields
+
+
+def _validate_window(fields: dict) -> None:
+    """時段與日期區間都是選填；填了就要說得通。"""
+    window = parse_window(fields.get("window_start_hhmm"), fields.get("window_end_hhmm"))
+    first_day = parse_date(fields.get("start_date"))
+    last_day = parse_date(fields.get("end_date"))
+    if first_day and last_day and last_day < first_day:
+        raise ValueError(MSG_BAD_DATE_ORDER)
+    # 每天／週一到週五／每週指定日 有一個固定時間，它必須落在時段內，
+    # 否則那條規則會變成「在時段裡挑一個離 09:00 最近的時間」，難解釋。
+    if window is not None and fields.get("schedule_type") != "interval":
+        if not window_contains(window, minutes_of(fields.get("time_hhmm") or "09:00")):
+            raise ValueError(MSG_TIME_OUTSIDE_WINDOW)
+    # 開始時間／結束時間可以只填一邊，也可以跨夜；空字串一律存成 NULL，
+    # 有填的順手補成兩位數（9:05 → 09:05）。
+    for key in ("window_start_hhmm", "window_end_hhmm"):
+        text = (fields.get(key) or "").strip()
+        if text:
+            hour, minute = parse_hhmm(text)
+            fields[key] = f"{hour:02d}:{minute:02d}"
+        else:
+            fields[key] = None
+    for key, parsed in (("start_date", first_day), ("end_date", last_day)):
+        fields[key] = date_text(parsed)
 
 
 def short_error(message, limit: int = 40) -> str:
@@ -316,17 +573,33 @@ class Scheduler:
         fired: list[str] = []
         for row in self.db.due_schedules(now_text):
             try:
-                upcoming = to_iso(self.next_run_for(row, after=now))
+                upcoming = self.next_run_for(row, after=now)
             except ValueError as exc:
                 # Broken row (hand-edited database): stop it, do not retry forever.
                 self.db.update_schedule(row["id"], enabled=False, last_status="error",
                                         last_error=short_error(exc))
                 self._changed(row["room_id"])
                 continue
-            if not self.db.claim_schedule(row["id"], row.get("next_run_at"), upcoming, now_text):
+            upcoming_text = to_iso(upcoming) if upcoming else None
+            # No further slot: this due slot is the schedule's last run — but only
+            # if it was a lawful slot itself. A row whose end date is long past
+            # must go quiet without firing once more.
+            last_call = upcoming_text is None
+            if last_call and not slot_is_allowed(row, parse_iso(row.get("next_run_at"))):
+                self.db.update_schedule(row["id"], enabled=False, next_run_at=None,
+                                        last_status="expired", last_error="")
+                log.info("定時討論已過有效區間：%s %s", row["id"], row.get("next_run_at"))
+                self._changed(row["room_id"])
+                continue
+            if not self.db.claim_schedule(row["id"], row.get("next_run_at"),
+                                          upcoming_text, now_text):
                 continue  # another loop (or a restart) has this slot already
             if self._missed(row, now):
-                self.db.finish_schedule(row["id"], "skipped", "錯過排定時間")
+                if last_call:
+                    self.db.update_schedule(row["id"], enabled=False, next_run_at=None,
+                                            last_status="expired", last_error="")
+                else:
+                    self.db.finish_schedule(row["id"], "skipped", "錯過排定時間")
                 log.info("定時討論略過（超過補跑時間）：%s %s", row["id"],
                          row.get("next_run_at"))
                 self._changed(row["room_id"])
@@ -335,22 +608,31 @@ class Scheduler:
                 message, turn = self.dispatch(row)
             except ScheduleError as exc:
                 self.db.finish_schedule(row["id"], "error", short_error(exc))
+                if last_call:
+                    self.db.update_schedule(row["id"], enabled=False, next_run_at=None)
                 log.warning("定時討論無法送出：%s %s", row["id"], exc)
                 self._changed(row["room_id"])
                 continue
+            if last_call:
+                # 最後一次送出了：排程停下來，清單上以「已結束」留在原位。
+                self.db.update_schedule(row["id"], enabled=False, next_run_at=None)
             self._watch(row, message, turn)
             fired.append(row["id"])
             log.info("定時討論已送出：%s room=%s message=%s", row["id"],
                      row["room_id"], message["id"])
         return fired
 
-    def next_run_for(self, row: dict, *, after: datetime | None = None) -> datetime:
+    def next_run_for(self, row: dict, *, after: datetime | None = None) -> datetime | None:
         return compute_next_run(
             schedule_type=row.get("schedule_type") or "daily",
             time_hhmm=row.get("time_hhmm") or "09:00",
             weekdays=row.get("weekdays") or (),
             interval_minutes=row.get("interval_minutes") or 60,
             timezone_name=row.get("timezone") or DEFAULT_TIMEZONE,
+            window_start_hhmm=row.get("window_start_hhmm"),
+            window_end_hhmm=row.get("window_end_hhmm"),
+            start_date=row.get("start_date"),
+            end_date=row.get("end_date"),
             after=after,
         )
 

@@ -86,9 +86,9 @@ def test_attachment_controls_are_present(auth_client):
 
 def test_assets_are_versioned_for_the_new_release(auth_client):
     html = _html(auth_client)
-    assert "/static/styles.css?v=1.4.4" in html
-    assert "/static/app.js?v=1.4.4" in html
+    assert "/static/styles.css?v=1.4.5" in html
+    assert "/static/app.js?v=1.4.5" in html
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert "musehub-v14" in sw
-    assert "/static/app.js?v=1.4.4" in sw
-    assert "/static/styles.css?v=1.4.4" in sw
+    assert "musehub-v15" in sw
+    assert "/static/app.js?v=1.4.5" in sw
+    assert "/static/styles.css?v=1.4.5" in sw

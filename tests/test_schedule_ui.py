@@ -94,3 +94,47 @@ def test_the_modal_is_mobile_friendly():
     assert ".sched-weekdays label" in css
     assert "-webkit-line-clamp: 2" in css  # a long prompt never blows up the sheet
     assert ".icon-btn.has-schedules::after" in css
+
+
+# --------------------------------------------------------------------------- #
+# v1.4.5：有效區間（每日時段／日期區間）
+# --------------------------------------------------------------------------- #
+def test_the_form_offers_an_optional_day_and_date_window():
+    block = _block()
+    assert "有效區間（選填，留空不限）" in block
+    # 每日時段用 <input type="time">、日期區間用 <input type="date">。
+    for cls in ("sched-win-start", "sched-win-end"):
+        assert cls in block
+    for cls in ("sched-start-date", "sched-end-date"):
+        assert cls in block
+    assert "winStart.type = 'time'" in block and "winEnd.type = 'time'" in block
+    assert "startDate.type = 'date'" in block and "endDate.type = 'date'" in block
+    assert "每日開始時間" in block and "每日結束時間" in block
+    assert "開始日期" in block and "結束日期" in block
+    assert "21:30～04:00" in block  # 跨夜時段的例子寫在說明裡
+
+
+def test_the_form_sends_the_window_and_warns_before_the_server_does():
+    block = _block()
+    for key in ("window_start_hhmm", "window_end_hhmm", "start_date", "end_date"):
+        assert f"{key}:" in block, key
+    assert "toast('開始與結束時間不可相同')" in block
+    assert "toast('結束日期不可早於開始日期')" in block
+
+
+def test_the_list_says_when_a_schedule_has_finished():
+    block = _block()
+    assert "s.expired" in block
+    assert "'已結束'" in block
+    assert "已超過截止日期" in block
+    assert "if (s.expired) toggle.hidden = true;" in block
+    # 已結束的不再讓 ⏰ 亮小圓點。
+    assert "s.enabled && s.next_run_at && !s.expired" in block
+
+
+def test_the_window_section_keeps_its_shape_on_both_widths():
+    css = _css()
+    assert ".sched-window {" in css
+    assert ".sched-window-row { display: grid; grid-template-columns: 1fr 1fr;" in css
+    assert ".sched-window-row input { padding: 9px 10px" in css
+    assert "@media (max-width: 380px)" in css

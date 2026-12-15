@@ -1681,7 +1681,8 @@
     if (!btn) return;
     if (!state.room) { btn.classList.remove('has-schedules'); return; }
     const list = await fetchSchedules(state.room.id);
-    const active = (list || []).filter((s) => s.enabled).length;
+    // 已結束（超過截止日期）的排程不留小圓點，它已經不會再跑了。
+    const active = (list || []).filter((s) => s.enabled && s.next_run_at && !s.expired).length;
     btn.classList.toggle('has-schedules', active > 0);
     btn.title = active ? `定時討論（${active} 個啟用）` : '定時討論';
   }
@@ -1702,7 +1703,8 @@
 
   function scheduleMetaText(s) {
     const bits = [];
-    if (s.enabled && s.next_run_at) bits.push('下次 ' + nextRunText(s.next_run_at));
+    if (s.expired) bits.push('已超過截止日期');
+    else if (s.enabled && s.next_run_at) bits.push('下次 ' + nextRunText(s.next_run_at));
     else if (!s.enabled) bits.push('已暫停');
     if (s.last_status === 'running') bits.push('執行中');
     else if (s.last_status === 'error') bits.push('上次失敗：' + (s.last_error || '錯誤'));
@@ -1711,13 +1713,18 @@
     return bits.join(' ・ ');
   }
 
+  function scheduleBadge(s) {
+    if (s.expired) return ['off', '已結束'];
+    return s.enabled ? ['on', '啟用'] : ['off', '暫停'];
+  }
+
   function scheduleRow(s) {
     const row = el('div', 'sched-row');
     const main = el('div', 'sched-main');
     const title = el('div', 'sched-title');
     title.appendChild(el('span', '', s.summary || '—'));
-    title.appendChild(el('span', 'sched-badge ' + (s.enabled ? 'on' : 'off'),
-      s.enabled ? '啟用' : '暫停'));
+    const [badgeClass, badgeText] = scheduleBadge(s);
+    title.appendChild(el('span', 'sched-badge ' + badgeClass, badgeText));
     main.appendChild(title);
     const text = ((s.name ? s.name + '：' : '') + (s.prompt || '')).trim();
     main.appendChild(el('div', 'sched-prompt', text.length > 120 ? text.slice(0, 120) + '…' : text));
@@ -1745,6 +1752,8 @@
     });
     const toggle = el('button', 'btn small', s.enabled ? '暫停' : '啟用');
     toggle.type = 'button';
+    // 已結束的排程不再給「暫停／啟用」：它已經沒有下一次，重新啟用也只會再判定為結束。
+    if (s.expired) toggle.hidden = true;
     toggle.addEventListener('click', async () => {
       toggle.disabled = true;
       try {
@@ -1818,6 +1827,7 @@
       prompt: room.kind === 'group' ? '@all ' : '', name: '',
       schedule_type: 'daily', time_hhmm: '09:00', weekdays: [1, 2, 3, 4, 5],
       interval_minutes: 60, enabled: true,
+      window_start_hhmm: '', window_end_hhmm: '', start_date: '', end_date: '',
     };
     const modal = el('div');
     modal.appendChild(el('h3', '', isNew ? '新增定時討論' : '編輯定時討論'));
@@ -1890,6 +1900,46 @@
     intervalField.appendChild(intervalInput);
     form.appendChild(intervalField);
 
+    // 有效區間（選填）：限制這個排程只能在某些時段／日期內執行。
+    const winBox = el('div', 'sched-window');
+    winBox.appendChild(el('div', 'sched-window-head', '有效區間（選填，留空不限）'));
+    const winTimeRow = el('div', 'sched-window-row');
+    const winStartField = el('label', 'field');
+    winStartField.appendChild(el('span', '', '每日開始時間'));
+    const winStart = el('input', 'sched-win-start');
+    winStart.type = 'time';
+    winStart.value = s.window_start_hhmm || '';
+    winStartField.appendChild(winStart);
+    const winEndField = el('label', 'field');
+    winEndField.appendChild(el('span', '', '每日結束時間'));
+    const winEnd = el('input', 'sched-win-end');
+    winEnd.type = 'time';
+    winEnd.value = s.window_end_hhmm || '';
+    winEndField.appendChild(winEnd);
+    winTimeRow.appendChild(winStartField);
+    winTimeRow.appendChild(winEndField);
+    winBox.appendChild(winTimeRow);
+
+    const winDateRow = el('div', 'sched-window-row');
+    const startDateField = el('label', 'field');
+    startDateField.appendChild(el('span', '', '開始日期'));
+    const startDate = el('input', 'sched-start-date');
+    startDate.type = 'date';
+    startDate.value = s.start_date || '';
+    startDateField.appendChild(startDate);
+    const endDateField = el('label', 'field');
+    endDateField.appendChild(el('span', '', '結束日期'));
+    const endDate = el('input', 'sched-end-date');
+    endDate.type = 'date';
+    endDate.value = s.end_date || '';
+    endDateField.appendChild(endDate);
+    winDateRow.appendChild(startDateField);
+    winDateRow.appendChild(endDateField);
+    winBox.appendChild(winDateRow);
+    winBox.appendChild(el('p', 'form-note',
+      '例：只在 09:00～13:30、12/15～12/20 之間執行；跨夜時段可填 21:30～04:00。'));
+    form.appendChild(winBox);
+
     const enabledField = el('label', 'radio-item');
     const enabledCb = el('input');
     enabledCb.type = 'checkbox';
@@ -1926,10 +1976,21 @@
         time_hhmm: timeInput.value || '09:00',
         weekdays: dayBoxes.filter((cb) => cb.checked).map((cb) => Number(cb.value)),
         interval_minutes: Number(intervalInput.value || 60),
+        window_start_hhmm: winStart.value || '',
+        window_end_hhmm: winEnd.value || '',
+        start_date: startDate.value || '',
+        end_date: endDate.value || '',
         enabled: enabledCb.checked,
       };
       if (!payload.prompt) return toast('請輸入內容');
       if (payload.schedule_type === 'weekly' && !payload.weekdays.length) return toast('請選至少一天');
+      if (payload.window_start_hhmm && payload.window_end_hhmm
+          && payload.window_start_hhmm === payload.window_end_hhmm) {
+        return toast('開始與結束時間不可相同');
+      }
+      if (payload.start_date && payload.end_date && payload.end_date < payload.start_date) {
+        return toast('結束日期不可早於開始日期');
+      }
       save.disabled = true;
       try {
         if (isNew) {

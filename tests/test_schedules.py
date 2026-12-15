@@ -26,9 +26,9 @@ from app.hub import EventBus, Hub
 from app.main import create_app
 from app.providers import ProviderRegistry
 from app.providers.base import ProviderError
-from app.scheduler import (DEFAULT_TIMEZONE, ScheduleError, Scheduler, compute_next_run,
-                           describe_schedule, normalise_weekdays, parse_hhmm, parse_iso,
-                           short_error, to_iso)
+from app.scheduler import (DEFAULT_TIMEZONE, ScheduleError, Scheduler, build_schedule_fields,
+                           compute_next_run, describe_schedule, is_expired, normalise_weekdays,
+                           parse_hhmm, parse_iso, short_error, to_iso)
 from app.security import Security
 
 PASSWORD = "test-pin-1234"
@@ -655,3 +655,335 @@ def test_the_app_starts_the_scheduler_and_fires_a_due_task(tmp_path):
         assert parse_iso(row["next_run_at"]) > datetime.now(timezone.utc)
     # Leaving the context closed the lifespan; the loop task must be gone.
     assert app.state.scheduler._task is None
+
+
+# --------------------------------------------------------------------------- #
+# v1.4.5：有效區間（每日時段／日期區間）
+# --------------------------------------------------------------------------- #
+def test_a_same_day_window_wakes_up_at_its_opening():
+    # 每隔 60 分鐘，但只在 09:00–13:30 之間（例：盤中）。
+    window = dict(window_start_hhmm="09:00", window_end_hhmm="13:30")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-15 08:00"),
+                            **window) == at_local("2026-12-15 09:00")
+    # 已經在時段裡：從時段開放的那個格點往下走，不會從現在多加一小時。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-15 09:40"),
+                            **window) == at_local("2026-12-15 10:00")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-15 10:00"),
+                            **window) == at_local("2026-12-15 11:00")
+
+
+def test_a_window_that_cannot_hold_another_step_moves_to_tomorrow():
+    window = dict(window_start_hhmm="09:00", window_end_hhmm="13:30")
+    # 13:10 + 60 分鐘會落在 14:10（時段外）→ 明天早上 09:00。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-15 13:10"),
+                            **window) == at_local("2026-12-16 09:00")
+    # 時段已經結束也一樣。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-15 14:00"),
+                            **window) == at_local("2026-12-16 09:00")
+    # 間隔比時段還長：一天只跑第一格。
+    midday = compute_next_run(schedule_type="interval", interval_minutes=600, after=at_local("2026-12-15 09:30"),
+                              **window)
+    assert midday == at_local("2026-12-16 09:00")
+    assert compute_next_run(schedule_type="interval", interval_minutes=600, after=at_local("2026-12-15 08:00"),
+                            **window) == at_local("2026-12-15 09:00")
+
+
+def test_an_overnight_window_spans_midnight():
+    # 21:30–04:00：深夜與凌晨都算在內。
+    window = dict(window_start_hhmm="21:30", window_end_hhmm="04:00")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-15 20:00"),
+                            **window) == at_local("2026-12-15 21:30")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-15 23:10"),
+                            **window) == at_local("2026-12-15 23:30")
+    # 02:00 屬於「昨晚 21:30 開始的那一段」，下一格是 02:30，不是今晚。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-16 02:00"),
+                            **window) == at_local("2026-12-16 02:30")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-16 03:40"),
+                            **window) == at_local("2026-12-16 21:30")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-16 04:30"),
+                            **window) == at_local("2026-12-16 21:30")
+
+
+def test_one_sided_windows_open_up_to_midnight():
+    only_start = dict(window_start_hhmm="09:00")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-15 07:00"),
+                            **only_start) == at_local("2026-12-15 09:00")
+    # 格點從時段開始算（09:00 + N×60 分鐘），所以 22:30 的下一格是 23:00。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-15 22:30"),
+                            **only_start) == at_local("2026-12-15 23:00")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-15 23:10"),
+                            **only_start) == at_local("2026-12-16 09:00")
+    only_end = dict(window_end_hhmm="10:00")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-15 09:30"),
+                            **only_end) == at_local("2026-12-15 10:00")
+    # 10:00 之後就沒有了，等明天。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, after=at_local("2026-12-15 10:05"),
+                            **only_end) == at_local("2026-12-16 00:00")
+
+
+def test_window_is_respected_by_the_wall_clock_modes_too():
+    # 每天 09:00，但時段是 08:00–10:00：照樣 09:00。
+    assert compute_next_run(schedule_type="daily", time_hhmm="09:00", window_start_hhmm="08:00",
+                            window_end_hhmm="10:00", after=at_local("2026-12-15 07:00")) == \
+        at_local("2026-12-15 09:00")
+    # 每天 02:00 ＋ 跨夜時段 21:30–04:00：凌晨兩點那一次是合法的。
+    assert compute_next_run(schedule_type="daily", time_hhmm="02:00", window_start_hhmm="21:30",
+                            window_end_hhmm="04:00", after=at_local("2026-12-16 01:00")) == \
+        at_local("2026-12-16 02:00")
+    # 時間落在時段外（手改資料庫才可能）：改在當天時段開始時跑，不會永遠不算。
+    outside = compute_next_run(schedule_type="daily", time_hhmm="23:00", window_start_hhmm="09:00",
+                               window_end_hhmm="13:30", after=at_local("2026-12-15 08:00"))
+    assert outside is not None and outside > at_local("2026-12-15 08:00")
+
+
+def test_a_future_start_date_is_never_skipped():
+    assert compute_next_run(schedule_type="daily", time_hhmm="09:00", start_date="2027-01-05",
+                            after=at_local("2026-12-15 08:00")) == at_local("2027-01-05 09:00")
+    assert compute_next_run(schedule_type="weekdays", time_hhmm="09:00", start_date="2026-12-19",
+                            after=at_local("2026-12-15 08:00")) == at_local("2026-12-21 09:00")
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, start_date="2027-01-05",
+                            after=at_local("2026-12-15 08:00")) == at_local("2027-01-05 00:00")
+
+
+def test_the_end_date_is_the_last_day():
+    assert compute_next_run(schedule_type="daily", time_hhmm="09:00", end_date="2026-12-15",
+                            after=at_local("2026-12-15 08:00")) == at_local("2026-12-15 09:00")
+    # 最後一天的時段用完了 → 沒有下一次。
+    assert compute_next_run(schedule_type="daily", time_hhmm="09:00", end_date="2026-12-15",
+                            after=at_local("2026-12-15 09:00")) is None
+    assert compute_next_run(schedule_type="daily", time_hhmm="09:00", end_date="2026-12-14",
+                            after=at_local("2026-12-15 08:00")) is None
+    # interval 也不能跨過 end_date。
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, end_date="2026-12-15",
+                            after=at_local("2026-12-15 23:30")) is None
+    assert compute_next_run(schedule_type="interval", interval_minutes=60, end_date="2026-12-15",
+                            after=at_local("2026-12-14 23:30")) == at_local("2026-12-15 00:30")
+
+
+def test_dates_and_window_together():
+    # 12/15–12/20 之間、每天 09:00–13:30、每 60 分鐘。
+    combo = dict(schedule_type="interval", interval_minutes=60, window_start_hhmm="09:00",
+                 window_end_hhmm="13:30", start_date="2026-12-15", end_date="2026-12-20")
+    assert compute_next_run(after=at_local("2026-12-20 13:10"), **combo) is None
+    assert compute_next_run(after=at_local("2026-12-19 13:10"), **combo) == at_local("2026-12-20 09:00")
+    assert compute_next_run(after=at_local("2026-12-21 08:00"), **combo) is None
+
+
+def test_window_and_date_values_are_validated_shortly():
+    assert len("日期格式需為 YYYY-MM-DD") <= 45
+    assert len("結束日期不可早於開始日期") <= 45
+    assert len("開始與結束時間不可相同") <= 45
+    assert len("時間需在有效時段內") <= 45
+    with pytest.raises(ValueError):
+        compute_next_run(schedule_type="daily", start_date="2026/12/15")
+    with pytest.raises(ValueError):
+        compute_next_run(schedule_type="daily", end_date="2026-02-30")
+    with pytest.raises(ValueError):
+        compute_next_run(schedule_type="daily", start_date="2026-12-20", end_date="2026-12-15")
+    with pytest.raises(ValueError):
+        compute_next_run(schedule_type="interval", window_start_hhmm="25:00")
+    with pytest.raises(ValueError):
+        compute_next_run(schedule_type="interval", window_start_hhmm="09:00", window_end_hhmm="09:00")
+
+
+def test_describe_schedule_shows_the_window_and_the_dates():
+    base = {"schedule_type": "interval", "interval_minutes": 60,
+            "window_start_hhmm": "09:00", "window_end_hhmm": "13:30",
+            "start_date": "2026-12-15", "end_date": "2026-12-20"}
+    assert describe_schedule(base) == "每 1 小時（09:00–13:30・12/15–12/20）"
+    assert describe_schedule({**base, "start_date": None, "end_date": None}) == "每 1 小時（09:00–13:30）"
+    assert describe_schedule({**base, "window_end_hhmm": None, "end_date": None,
+                              "start_date": None}) == "每 1 小時（09:00 後）"
+    assert describe_schedule({**base, "window_start_hhmm": None, "start_date": None,
+                              "end_date": None}) == "每 1 小時（13:30 前）"
+    assert describe_schedule({"schedule_type": "daily", "time_hhmm": "09:00",
+                              "window_start_hhmm": "08:00", "window_end_hhmm": "10:00"}) == \
+        "每天 09:00（08:00–10:00）"
+    assert describe_schedule({"schedule_type": "daily", "time_hhmm": "09:00",
+                              "end_date": "2026-12-20"}) == "每天 09:00（至 12/20）"
+    assert describe_schedule({"schedule_type": "daily", "time_hhmm": "09:00"}) == "每天 09:00"
+
+
+def test_is_expired_only_looks_at_the_end_date():
+    today = datetime.now(SHANGHAI).date()
+    assert is_expired({"end_date": None}) is False
+    assert is_expired({"end_date": today.isoformat()}) is False
+    assert is_expired({"end_date": (today - timedelta(days=1)).isoformat()}) is True
+    assert is_expired({"end_date": "亂寫"}) is False  # 壞資料不該讓整份清單爆掉
+
+
+def test_build_schedule_fields_normalises_the_window():
+    fields = build_schedule_fields({
+        "prompt": "hi", "schedule_type": "interval", "interval_minutes": 30,
+        "window_start_hhmm": "9:05", "window_end_hhmm": "13:30",
+        "start_date": "2026-12-15", "end_date": ""})
+    assert fields["window_start_hhmm"] == "09:05"
+    assert fields["window_end_hhmm"] == "13:30"
+    assert fields["start_date"] == "2026-12-15"
+    assert fields["end_date"] is None
+    # 舊的呼叫端（不帶新欄位）仍然是「不限」。
+    legacy = build_schedule_fields({"prompt": "hi"})
+    assert legacy["window_start_hhmm"] is None and legacy["end_date"] is None
+
+
+def test_a_wall_clock_time_outside_the_window_is_refused():
+    with pytest.raises(ValueError) as exc:
+        build_schedule_fields({"prompt": "hi", "schedule_type": "daily", "time_hhmm": "23:00",
+                               "window_start_hhmm": "09:00", "window_end_hhmm": "13:30"})
+    assert str(exc.value) == "時間需在有效時段內"
+    # interval 不看固定時間，所以不檢查。
+    build_schedule_fields({"prompt": "hi", "schedule_type": "interval",
+                           "window_start_hhmm": "09:00", "window_end_hhmm": "13:30"})
+
+
+# --------------------------------------------------------------------------- #
+# v1.4.5：API 與 UI 接線
+# --------------------------------------------------------------------------- #
+def test_create_with_a_window_round_trips(auth_client, room):
+    r = auth_client.post(f"/api/rooms/{room['id']}/schedules", json={
+        "prompt": "@all 盤中看一下", "schedule_type": "interval", "interval_minutes": 60,
+        "window_start_hhmm": "09:00", "window_end_hhmm": "13:30",
+        "start_date": "2026-12-15", "end_date": "2026-12-20"})
+    assert r.status_code == 200, r.text
+    row = r.json()["schedule"]
+    assert row["window_start_hhmm"] == "09:00"
+    assert row["window_end_hhmm"] == "13:30"
+    assert row["start_date"] == "2026-12-15"
+    assert row["end_date"] == "2026-12-20"
+    assert row["expired"] is False
+    assert row["summary"].startswith("每 1 小時（09:00–13:30・12/15–12/20）")
+
+    patched = auth_client.patch(f"/api/schedules/{row['id']}", json={
+        "window_start_hhmm": "", "window_end_hhmm": "", "start_date": "", "end_date": ""})
+    assert patched.status_code == 200, patched.text
+    cleared = patched.json()["schedule"]
+    assert cleared["window_start_hhmm"] is None and cleared["end_date"] is None
+    assert cleared["summary"] == "每 1 小時"
+
+
+@pytest.mark.parametrize("body,detail", [
+    ({"prompt": "hi", "start_date": "2026/12/15"}, "日期格式需為 YYYY-MM-DD"),
+    ({"prompt": "hi", "end_date": "12-20"}, "日期格式需為 YYYY-MM-DD"),
+    ({"prompt": "hi", "start_date": "2026-12-20", "end_date": "2026-12-15"}, "結束日期不可早於開始日期"),
+    ({"prompt": "hi", "schedule_type": "interval", "window_start_hhmm": "09:00",
+      "window_end_hhmm": "09:00"}, "開始與結束時間不可相同"),
+    ({"prompt": "hi", "schedule_type": "daily", "time_hhmm": "23:00",
+      "window_start_hhmm": "09:00", "window_end_hhmm": "13:30"}, "時間需在有效時段內"),
+])
+def test_bad_windows_are_one_short_400(auth_client, room, body, detail):
+    r = auth_client.post(f"/api/rooms/{room['id']}/schedules", json=body)
+    assert r.status_code == 400
+    assert r.json()["detail"] == detail
+    assert len(r.json()["detail"]) <= 45
+
+
+def test_a_schedule_created_after_its_window_is_already_finished(auth_client, room):
+    r = auth_client.post(f"/api/rooms/{room['id']}/schedules", json={
+        "prompt": "@all 早就過了", "end_date": "2020-01-01"})
+    assert r.status_code == 200, r.text
+    row = r.json()["schedule"]
+    assert row["expired"] is True
+    assert row["enabled"] is False
+    assert row["next_run_at"] is None
+    assert row["last_status"] == "expired"
+
+
+def test_an_old_database_gains_the_window_columns(tmp_path):
+    """v1.4.4 的資料庫直接升級：欄位補上、舊排程照原樣跑。"""
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE scheduled_tasks (
+            id TEXT PRIMARY KEY, room_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+            prompt TEXT NOT NULL DEFAULT '', schedule_type TEXT NOT NULL DEFAULT 'daily',
+            time_hhmm TEXT NOT NULL DEFAULT '09:00', weekdays TEXT NOT NULL DEFAULT '[]',
+            interval_minutes INTEGER NOT NULL DEFAULT 60,
+            timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+            enabled INTEGER NOT NULL DEFAULT 1, last_run_at TEXT, next_run_at TEXT,
+            last_status TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '',
+            run_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+    """)
+    conn.execute("INSERT INTO scheduled_tasks (id, room_id, prompt, schedule_type, time_hhmm,"
+                 " next_run_at, created_at, updated_at) VALUES"
+                 " ('s1','r1','@all 舊排程','daily','09:00','2030-01-01T01:00:00Z','x','x')")
+    conn.commit()
+    conn.close()
+
+    db = Database(str(path))
+    try:
+        row = db.get_schedule("s1")
+        assert row["summary"] == "每天 09:00"
+        assert row["window_start_hhmm"] is None and row["window_end_hhmm"] is None
+        assert row["start_date"] is None and row["end_date"] is None
+        assert row["expired"] is False
+        assert row["prompt"] == "@all 舊排程"
+        # 舊排程的時間計算跟 1.4.4 一樣。
+        assert compute_next_run(schedule_type="daily", time_hhmm="09:00",
+                                after=at_local("2026-12-15 08:00")) == at_local("2026-12-15 09:00")
+        # 新欄位可以寫進去。
+        updated = db.update_schedule("s1", window_start_hhmm="09:00", window_end_hhmm="13:30")
+        assert updated["summary"] == "每天 09:00（09:00–13:30）"
+    finally:
+        db.close()
+
+
+# --------------------------------------------------------------------------- #
+# v1.4.5：排程器遇到時段與截止日期
+# --------------------------------------------------------------------------- #
+async def test_an_interval_inside_a_window_only_fires_inside_it(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    now_local = datetime.now(SHANGHAI)
+    # 一個「現在就在時段裡」的視窗：從現在這一分鐘到 +1 小時。
+    start = (now_local - timedelta(minutes=1)).strftime("%H:%M")
+    end = (now_local + timedelta(hours=1)).strftime("%H:%M")
+    if start >= end:  # 跨夜的那一分鐘，跳過這條（另一條測試顧到了）
+        pytest.skip("現在正好在跨夜邊界")
+    schedule = due_schedule(harness, room, minutes_ago=1, schedule_type="interval",
+                            interval_minutes=30, window_start_hhmm=start,
+                            window_end_hhmm=end, prompt="@all 時段內")
+    assert await harness.scheduler.tick() == [schedule["id"]]
+    nxt = parse_iso(harness.db.get_schedule(schedule["id"])["next_run_at"])
+    assert nxt > datetime.now(timezone.utc)
+    local = nxt.astimezone(SHANGHAI)
+    assert start <= local.strftime("%H:%M") <= end
+
+
+async def test_the_last_slot_fires_and_then_the_row_rests(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    today = datetime.now(SHANGHAI).date().isoformat()
+    schedule = due_schedule(harness, room, minutes_ago=1, end_date=today, prompt="@all 最後一次")
+    assert await harness.scheduler.tick() == [schedule["id"]]
+
+    row = harness.db.get_schedule(schedule["id"])
+    assert row["next_run_at"] is None
+    assert row["enabled"] is False  # 不會再跑，但那一列還看得到
+    assert await await_until(lambda: harness.db.get_schedule(schedule["id"])["last_status"] == "ok")
+    assert [m for m in harness.db.list_messages(room["id"]) if m["sender_type"] == "user"]
+
+
+async def test_a_schedule_past_its_end_date_is_put_to_rest(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    schedule = due_schedule(harness, room, minutes_ago=1, end_date="2020-01-01")
+    assert await harness.scheduler.tick() == []
+    row = harness.db.get_schedule(schedule["id"])
+    assert row["enabled"] is False
+    assert row["next_run_at"] is None
+    assert row["last_status"] == "expired"
+    assert [m for m in harness.db.list_messages(room["id"]) if m["sender_type"] == "user"] == []
+
+
+async def test_a_future_start_date_is_not_pulled_forward(harness):
+    bot = harness.add_bot("阿明", FakeProvider())
+    room = harness.group([bot], auto_mode="discuss")
+    future = (datetime.now(SHANGHAI).date() + timedelta(days=5)).isoformat()
+    schedule = due_schedule(harness, room, minutes_ago=1, start_date=future)
+    assert await harness.scheduler.tick() == [schedule["id"]]
+    row = harness.db.get_schedule(schedule["id"])
+    assert parse_iso(row["next_run_at"]).astimezone(SHANGHAI).date().isoformat() >= future

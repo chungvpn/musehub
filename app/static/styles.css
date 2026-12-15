@@ -515,6 +515,18 @@ textarea.secret { min-height: 96px; font-family: ui-monospace, SFMono-Regular, M
 }
 .sched-weekdays input { width: auto; }
 textarea.sched-prompt-input { min-height: 76px; line-height: 1.4; }
+.sched-window {
+  border: 1px solid var(--line); border-radius: 14px; background: var(--panel-2);
+  padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 8px;
+}
+.sched-window-head { font-size: 13px; font-weight: 600; color: var(--text); }
+.sched-window-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.sched-window-row .field { margin-top: 0; min-width: 0; }
+.sched-window-row input { padding: 9px 10px; font-size: 14px; min-width: 0; }
+.sched-window .form-note { margin: 0; }
+@media (max-width: 380px) {
+  .sched-window-row { grid-template-columns: 1fr; }
+}
 
 /* ---------- mobile ---------- */
 @media (max-width: 860px) {
