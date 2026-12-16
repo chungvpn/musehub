@@ -2,8 +2,8 @@
 const CACHE = 'musehub-v17';
 const SHELL = [
   '/',
-  '/static/app.js?v=1.4.7',
-  '/static/styles.css?v=1.4.7',
+  '/static/app.js?v=1.4.8',
+  '/static/styles.css?v=1.4.8',
   '/manifest.webmanifest',
   '/static/icons/icon-192.png',
   '/static/icons/apple-touch-icon.png'

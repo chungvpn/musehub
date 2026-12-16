@@ -17,6 +17,8 @@ password-protected, cookies and API keys encrypted at rest in a single SQLite fi
   可加**每日時段**（含跨夜）與**日期區間**（例：只在 09:00–13:30、12/15–12/20 之間跑）；
   「每隔幾分鐘」還能選**執行日**（每天／上班日週一到週五／自選星期，週末不跑）；
   時間到自動以你的身分送進聊天室，回覆照這個聊天室原本的規則走
+- **長回覆不會被截斷**：Muse 慢慢寫的長回覆（中途想事情、跑工具）會等安靜 30 秒才收手，
+  不會再停在半句
 - **圖片與檔案**：📎 上傳、貼上剪貼簿圖片、氣泡內看圖／播影片、下載附件；
   AI 產生的圖片／影片也會自動存回 MuseHub 顯示
 - 桌機雙欄配置、深／淺色自動切換
@@ -291,7 +293,7 @@ Safari 開你的 MuseHub 網址（例如 `https://musehub.example.com`）→ 分
 | `HUB_UID`／`HUB_GID` | `1000` | 容器執行身分，需與 `data/` 擁有者一致（deploy.sh 自動填） |
 | `MUSE_REPLY_TIMEOUT` | `240` | 等 Muse 回覆的上限（秒） |
 | `MUSE_POLL_INTERVAL` | `1.5` | 讀取 Muse 對話的間隔（秒） |
-| `MUSE_QUIET_SECONDS` | `6` | 回覆安靜多久視為完成（秒） |
+| `MUSE_QUIET_SECONDS` | `30` | 回覆安靜多久視為完成（秒）。Muse 寫長回覆中途會停一下（想事情、呼叫工具），停得比這個久才會被當成講完；1.4.8 起預設從 6 秒改成 30 秒 |
 | `HUB_REPLY_WATCHDOG` | 自動 | 單次回覆的硬上限（秒）；`0`＝`MUSE_REPLY_TIMEOUT`／`API_REPLY_TIMEOUT` 較大者 + 60。模型卡住時只讓該則回覆逾時，不會鎖住整個聊天室 |
 | `HUB_HISTORY_LIMIT` | `50` | 送給模型的最後訊息數 |
 | `HUB_MAX_REPLIES` | `20` | 一則發言最多觸發幾個機器人（`@all`／自動討論不受此限，固定跑完 2 輪） |
@@ -360,6 +362,7 @@ Cookie → POST muse.ai/api/auth/check   → access_token
 | 「VM 暫時無法連上 / HTTP 502」 | Muse 的 VM 在休眠或重啟；系統會自動喚醒重試，稍後再試 |
 | 回覆錯誤出現 `Failed to WS_SEND, curl: (55) Connection reset by peer` | 1.3.2 之前的版本會把這個原始錯誤直接顯示，而且壞掉的通道會被一直重用，該帳號之後每一則都失敗。1.3.2 起通道斷線會自動重建並重試一次（送出階段失敗可直接重送；讀取階段只有 GET／冪等請求重試），並以繁體中文說明；通道最多重用 200 秒 |
 | 排程一觸發，定時討論的清單就自己跳出來擋住畫面 | 1.4.7 之前的版本：彈窗關掉只是收起來、內容還留在頁面上，排程每次在背景跑（`schedules.changed`）就把它當成「還開著」而重新打開。1.4.7 起只有你按 ⏰ 才會開，關掉時內容也一起清掉 |
+| 回覆講到一半就斷掉（例如停在「結論：」或「我」），Muse 網頁上其實還在寫 | 1.4.7 之前：Muse 用 `status="streaming"` 標示「還在寫」，舊版把任何非空白的 status 都當成「已完成」，回覆只要安靜 2 秒就收手，長回覆就被截在半句。1.4.8 起只有 `status` 真的是 `complete`（或 `true`）才算完成、2 秒就收；還在寫的會等安靜 30 秒（`MUSE_QUIET_SECONDS`），而且一次讀 50 則事件，長回覆中間的工具／進度事件不會把回覆擠出窗外。升級後舊 `.env` 若還寫著 `MUSE_QUIET_SECONDS=6`，請刪掉那一行（或改成 30）；用 `bash deploy.sh` 升級會自動幫你改 |
 | 回覆很久沒出現 | 先看 `/healthz`；再看 `docker compose logs`。若帳號方案有限制，Muse 網頁上通常看得到該對話仍在執行 |
 | 一則卡在「思考中」、之後的訊息也都沒人回 | 1.3.1 起每次回覆都有硬上限（`HUB_REPLY_WATCHDOG`，預設約 5 分鐘）：卡住的那則會被標成「回覆逾時」，後面的訊息照常回。若整頁停住，重新載入即可；日誌會有一行 `reply watchdog fired` 或 `reply failed` 標明聊天室與訊息 |
 | 群組沒人回 | 模式是「不自動回」且沒 `@`；打 `@成員名`、`@all`，或用「全員輪流回／自動討論」 |
@@ -408,6 +411,9 @@ Email 自動登入（以假 Playwright 驗證兩階段、驗證碼／密碼、�
 建立／修改／清空與短錯誤訊息）、
 背景排程變化不彈窗（`schedules.changed` 在清單關著時不得重開彈窗、`closeModal` 清空內容，
 1.4.7 回歸測試；`tools/check_schedules.py` 另外在真的 Chromium 裡製造一次背景變化驗證）、
+長回覆不被截斷（`status="streaming"` 不算完成、中途停頓要等滿 `MUSE_QUIET_SECONDS` 才收、
+`status="complete"` 仍然很快結束、50 則事件的視窗不會把回覆擠掉、預設安靜窗 30 秒，
+1.4.8 回歸測試）、
 以及啟動 uvicorn 的即時伺服器煙霧測試。
 桌面版另有：區網 HTTP 下 session cookie 不加 `Secure`（https 時加、`HUB_COOKIE_SECURE`
 可強制）、`sys.frozen` 時 `app/static` 與 `data/` 的路徑解析、零設定 `.env` 產生、

@@ -39,6 +39,15 @@ else
   say "沿用現有 .env"
 fi
 
+# v1.4.8: the old .env.example pinned MUSE_QUIET_SECONDS=6, and a reply that
+# paused longer than 6 s mid-generation was cut in half. An existing .env keeps
+# that line, so the new default would never apply — move only the old default;
+# any other value is left alone.
+if grep -qE '^MUSE_QUIET_SECONDS=[[:space:]]*6(\.0*)?[[:space:]]*$' .env; then
+  sed -i 's|^MUSE_QUIET_SECONDS=.*|MUSE_QUIET_SECONDS=30|' .env
+  say "已把 .env 的 MUSE_QUIET_SECONDS 從 6 改成 30（舊值會把長回覆截斷）"
+fi
+
 mkdir -p data
 # Let the container write ./data as the current user.
 if ! grep -q '^HUB_UID=' .env; then

@@ -152,8 +152,8 @@ def test_the_version_and_service_worker_cache_moved_on():
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
     main_py = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
 
-    assert '/static/app.js?v=1.4.7' in html
-    assert '/static/styles.css?v=1.4.7' in html
+    assert '/static/app.js?v=1.4.8' in html
+    assert '/static/styles.css?v=1.4.8' in html
     assert "musehub-v17" in sw
     assert "?v=1.4.3" not in html and "?v=1.4.3" not in sw
-    assert 'VERSION = "1.4.7"' in main_py
+    assert 'VERSION = "1.4.8"' in main_py

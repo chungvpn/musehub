@@ -41,7 +41,7 @@ class Settings:
     session_days: int = 30
     muse_reply_timeout: float = 240.0
     muse_poll_interval: float = 1.5
-    muse_quiet_seconds: float = 6.0
+    muse_quiet_seconds: float = 30.0
     api_timeout: float = 300.0
     reply_watchdog_seconds: float = 0.0
     history_limit: int = 50
@@ -76,7 +76,7 @@ class Settings:
             session_days=_int("HUB_SESSION_DAYS", 30),
             muse_reply_timeout=_float("MUSE_REPLY_TIMEOUT", 240.0),
             muse_poll_interval=_float("MUSE_POLL_INTERVAL", 1.5),
-            muse_quiet_seconds=_float("MUSE_QUIET_SECONDS", 6.0),
+            muse_quiet_seconds=_float("MUSE_QUIET_SECONDS", 30.0),
             api_timeout=_float("API_REPLY_TIMEOUT", 300.0),
             reply_watchdog_seconds=_float("HUB_REPLY_WATCHDOG", 0.0),
             history_limit=_int("HUB_HISTORY_LIMIT", 50),

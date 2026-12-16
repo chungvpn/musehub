@@ -700,3 +700,204 @@ async def test_vm_restart_502_is_retried_on_the_same_tunnel(settings, monkeypatc
     assert len(_StubGateway.made) == 1
     assert not _StubGateway.made[0].closed, "VM 短暫忙碌不需要重建通道"
     await acct.close()
+
+
+# -- a long reply must not be cut off mid-sentence (v1.4.8) -----------------
+def test_only_a_real_terminal_status_finishes_a_reply():
+    """``payload.status`` is a string, so ``bool(status)`` marked everything final.
+
+    v1.4.7 used ``bool(payload.get("status"))``: any non-empty string — the
+    ``"streaming"`` Muse actually sends while it writes — counted as finished,
+    the poll loop then returned after 2 s of silence and the user saw half a
+    reply (the text stopped at ``結論：``).
+    """
+    from app.providers.muse_provider import _is_final_status
+
+    for status in ("streaming", "in_progress", "pending", "generating",
+                   "running", "queued", "", None, 0, False, [], {}):
+        assert _is_final_status(status) is False, f"{status!r} 不是完成"
+
+    for status in (True, "complete", "completed", "done", "finished", "final",
+                   " COMPLETE ", "Completed"):
+        assert _is_final_status(status) is True, f"{status!r} 應該是完成"
+
+
+def test_collect_replies_does_not_treat_streaming_as_final():
+    from app.providers.muse_provider import collect_replies
+
+    def reply(seq, text, status):
+        return {"seq": seq, "event_name": "message.assistant",
+                "payload": {"display_text": text, "message_id": f"m{seq}",
+                            "status": status}}
+
+    streaming = collect_replies([reply(6, "結論：", "streaming")], baseline=1)
+    assert [(s, t, f) for s, t, f in streaming] == [(6, "結論：", False)]
+    done = collect_replies([reply(6, "結論：好了。", "complete")], baseline=1)
+    assert done[0][2] is True
+
+
+def _stream_ctx(ctx_bot=None, **kw):
+    b = ctx_bot or bot()
+    return ReplyContext(bot=b, room={"id": "r", "kind": "direct", "name": "私人"},
+                        user_name="使用者", system_prompt="", transcript="[使用者]: 幫我看訂單",
+                        messages=[{"role": "user", "content": "[使用者]: 幫我看訂單"}],
+                        session_id=None, **kw)
+
+
+def _patch_tunnel(monkeypatch, script):
+    server = FakeGatewayServer(responder=script)
+    server.start()
+    transport = FakeTransport(server)
+    monkeypatch.setattr(protocol, "fetch_session_info", lambda cookies: {"vm_id": "vm-1"})
+    monkeypatch.setattr(protocol, "fetch_access_token", lambda cookies: "a")
+    monkeypatch.setattr(protocol, "fetch_hatch_token", lambda c, a, v: "h")
+    monkeypatch.setattr(protocol, "WebSocketTransport",
+                        lambda url, timeout=20: transport)
+    return script, server
+
+
+class _GrowingReply:
+    """Serves ``chat.history`` the way Muse does while it writes a long reply.
+
+    The text grows in place on the same message; between the two halves Muse
+    returns the *unchanged* partial text for ``pause`` seconds (thinking, a
+    tool call), and only then appends the rest. ``status`` is what Muse sends
+    for a message that is still being written — ``"streaming"``.
+    """
+
+    def __init__(self, parts, *, status="streaming", pause=0.0, filler=0):
+        self.parts = list(parts)
+        self.status = status
+        self.pause = pause
+        self.filler = filler
+        self.paths: list[str] = []
+        self.limits: list[int] = []
+        self.first_part_at: float | None = None
+        self.served_first = False
+        self.seq = 6
+
+    def _events(self, text, *, final_status=None):
+        events = [{"seq": self.seq, "event_name": "message.assistant",
+                   "payload": {"display_text": text, "message_id": "m-growth",
+                               "status": final_status if final_status is not None
+                               else self.status}}]
+        # Progress/tool events Muse also writes into the history; they push the
+        # assistant message towards the far end of the window.
+        for i in range(self.filler):
+            events.append({"seq": self.seq + 1 + i, "event_name": "delta.tool",
+                           "payload": {"role": "assistant", "note": f"step {i}"}})
+        return events
+
+    def __call__(self, path, body):
+        self.paths.append(path)
+        if path.startswith("/session/start"):
+            return 200, {"ok": True, "result": {"session_id": "sess-1"}}
+        if path.startswith("/session/rename"):
+            return 200, {"ok": True, "result": {}}
+        if path.startswith("/chat/stream"):
+            return 200, {"ok": True}
+        if path.startswith("/chat/history"):
+            import re
+            m = re.search(r"limit=(\d+)", path)
+            limit = int(m.group(1)) if m else 0
+            self.limits.append(limit)
+            if limit <= 1:            # the baseline read
+                return 200, {"ok": True, "result": {"chat_events": []}}
+            text = self.parts[0]
+            if len(self.parts) > 1:
+                now = time.monotonic()
+                if not self.served_first:
+                    self.served_first = True
+                    self.first_part_at = now
+                elif now - (self.first_part_at or now) >= self.pause:
+                    text = "".join(self.parts)
+            events = self._events(text)
+            return 200, {"ok": True, "result": {"chat_events": events[-limit:]}}
+        return 404, {"error": "route not found"}
+
+
+@pytest.mark.asyncio
+async def test_a_streaming_reply_waits_out_a_mid_reply_pause(monkeypatch, tmp_path):
+    """The v1.4.8 bug: Muse pauses >2 s mid-reply and the reply was cut there.
+
+    Muse keeps the message ``status="streaming"`` while it writes, so the pause
+    must be measured against ``muse_quiet_seconds``, not the 2 s settle window
+    used for a message Muse has marked ``complete``. The poll floor is 0.5 s and
+    the quiet floor 2 s, so this is scaled as far down as those allow: settle
+    window 0.2 s, pause 0.7 s, quiet 2 s (the default floor). The old
+    ``bool(status)`` ended the turn at 0.2 s and dropped the second half.
+    """
+    from app.providers import muse_provider
+
+    monkeypatch.setattr(muse_provider, "FINAL_SETTLE_SECONDS", 0.2)
+    settings = Settings(db_path=str(tmp_path / "m.db"), password="p", secret="s",
+                        muse_reply_timeout=15.0, muse_poll_interval=0.05,
+                        muse_quiet_seconds=2.0)
+    script, _server = _patch_tunnel(monkeypatch, None)
+    script = _GrowingReply(["我先看了一下你的三筆訂單，結論：",
+                            "全部都在路上，明天下午到貨。"], pause=0.7)
+    _server.responder = script
+
+    provider = MuseProvider(bot(), settings)
+    text = await collect(provider, _stream_ctx())
+    await provider.aclose()
+
+    assert text == "我先看了一下你的三筆訂單，結論：全部都在路上，明天下午到貨。", \
+        "Muse 中途停頓不該把回覆截斷在「結論：」"
+    assert _server.error is None
+
+
+@pytest.mark.asyncio
+async def test_a_completed_reply_still_finishes_quickly(monkeypatch, tmp_path):
+    """``status="complete"`` must not wait the whole 30 s quiet window."""
+    from app.providers import muse_provider
+
+    monkeypatch.setattr(muse_provider, "FINAL_SETTLE_SECONDS", 0.2)
+    settings = Settings(db_path=str(tmp_path / "m.db"), password="p", secret="s",
+                        muse_reply_timeout=10.0, muse_poll_interval=0.05,
+                        muse_quiet_seconds=3.0)          # a long quiet window
+    script = _GrowingReply(["好了，全部都在路上。"], status="complete")
+    _patch_tunnel(monkeypatch, script)
+
+    provider = MuseProvider(bot(), settings)
+    started = time.monotonic()
+    text = await collect(provider, _stream_ctx())
+    elapsed = time.monotonic() - started
+    await provider.aclose()
+
+    assert text == "好了，全部都在路上。"
+    assert elapsed < 1.5, f"完整的回覆不該等滿安靜視窗（花了 {elapsed:.2f}s）"
+
+
+@pytest.mark.asyncio
+async def test_a_reply_survives_many_progress_events_in_the_window(monkeypatch, tmp_path):
+    """A 15-event window lost the assistant message behind tool/progress events."""
+    settings = Settings(db_path=str(tmp_path / "m.db"), password="p", secret="s",
+                        muse_reply_timeout=8.0, muse_poll_interval=0.05,
+                        muse_quiet_seconds=0.4)
+    script = _GrowingReply(["第一段。第二段。第三段。結論：全部都在路上。"], filler=40)
+    _patch_tunnel(monkeypatch, script)
+
+    provider = MuseProvider(bot(), settings)
+    text = await collect(provider, _stream_ctx())
+    await provider.aclose()
+
+    assert text == "第一段。第二段。第三段。結論：全部都在路上。"
+    assert 15 not in script.limits, "輪詢要看 50 則事件，15 則會把回覆擠出窗外"
+    assert all(limit >= 50 or limit <= 1 for limit in script.limits), script.limits
+
+
+def test_the_default_quiet_window_covers_a_long_muse_pause(monkeypatch, tmp_path):
+    """The 6 s default cut replies whose Muse pause was longer than 6 s."""
+    from app.config import Settings as S
+
+    assert S(db_path=str(tmp_path / "x.db")).muse_quiet_seconds >= 30.0
+
+    monkeypatch.setenv("MUSEHUB_DB", str(tmp_path / "env.db"))
+    monkeypatch.setenv("HUB_ALLOW_NO_PASSWORD", "1")
+    monkeypatch.delenv("HUB_PASSWORD", raising=False)
+    monkeypatch.delenv("MUSE_QUIET_SECONDS", raising=False)
+    assert S.from_env().muse_quiet_seconds >= 30.0
+
+    monkeypatch.setenv("MUSE_QUIET_SECONDS", "12")
+    assert S.from_env().muse_quiet_seconds == 12.0, "設定檔的值仍然可以覆蓋預設"

@@ -38,6 +38,11 @@ log = logging.getLogger("musehub.muse")
 # turn of a conversation.
 IDLE_CLOSE_SECONDS = 200
 
+# Silence that ends a reply Muse has explicitly marked as finished. A reply that
+# is still being written waits ``muse_quiet_seconds`` instead; this short settle
+# window only covers the last poll or two after ``status="complete"``.
+FINAL_SETTLE_SECONDS = 2.0
+
 # Requests that can be repeated after the tunnel died *during the response*
 # without duplicating a side effect (the VM may already have processed them).
 _REPEATABLE = frozenset({"session.rename", "chat.mark_seen", "chat.cancel",
@@ -239,6 +244,28 @@ def _is_genuine_reply(ev: dict, baseline: int) -> bool:
     return bool(_event_text(ev).strip())
 
 
+# Status strings that really mean "this reply is finished".
+_FINAL_STATUSES = frozenset({"complete", "completed", "done", "finished", "final"})
+
+
+def _is_final_status(status) -> bool:
+    """True only when Muse reports that this message is finished.
+
+    ``payload.status`` is a *string*, so the old ``bool(status)`` marked every
+    non-empty value as final — ``"streaming"``, ``"in_progress"``,
+    ``"pending"``, ``"generating"`` included. The poll loop then treated the
+    reply as done and returned after 2 s of silence, cutting a long reply in
+    half (v1.4.8: the text stopped at ``結論：`` while Muse kept generating).
+    Only a real boolean ``True`` or one of ``_FINAL_STATUSES`` may finish a
+    reply early; a missing or unknown status keeps waiting for silence.
+    """
+    if isinstance(status, bool):
+        return status
+    if not isinstance(status, str):
+        return False
+    return status.strip().lower() in _FINAL_STATUSES
+
+
 def collect_replies(events: list[dict], baseline: int) -> list[tuple[int, str, bool]]:
     """Return (seq, text, final) for genuine assistant replies, newest state."""
     known: dict[str, tuple[int, str, bool]] = {}
@@ -247,7 +274,8 @@ def collect_replies(events: list[dict], baseline: int) -> list[tuple[int, str, b
             continue
         payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
         key = str(payload.get("message_id") or ev.get("message_id") or ev.get("seq"))
-        known[key] = (int(ev.get("seq") or 0), _event_text(ev), bool(payload.get("status")))
+        known[key] = (int(ev.get("seq") or 0), _event_text(ev),
+                      _is_final_status(payload.get("status")))
     return [known[k] for k in sorted(known, key=lambda k: known[k][0])]
 
 
@@ -402,7 +430,7 @@ class MuseProvider(BaseProvider):
             pass
         return sid
 
-    async def _history(self, session_id: str | None, limit: int = 15) -> list[dict]:
+    async def _history(self, session_id: str | None, limit: int = 50) -> list[dict]:
         body: dict = {"limit": limit}
         if session_id:
             body["session_id"] = session_id
@@ -562,6 +590,9 @@ class MuseProvider(BaseProvider):
         baseline = max((int(e.get("seq") or 0) for e in events), default=0)
 
         poll = max(0.5, self.settings.muse_poll_interval)
+        # A reply Muse has not marked as finished may pause for a long time in
+        # the middle (thinking, tool calls, writing a long analysis), so silence
+        # only ends it after ``muse_quiet_seconds`` (default 30 s).
         quiet = max(2.0, self.settings.muse_quiet_seconds)
         deadline = time.monotonic() + self.settings.muse_reply_timeout
         emitted = ""
@@ -573,7 +604,10 @@ class MuseProvider(BaseProvider):
                 return
             await asyncio.sleep(poll)
             try:
-                events = await self._history(session_id, 15)
+                # 50 events, not 15: a long reply with many tool/progress events
+                # would push the assistant message out of a 15-event window and
+                # look like "nothing new" while Muse was still writing.
+                events = await self._history(session_id, 50)
             except MuseError:
                 continue
             replies = collect_replies(events, baseline)
@@ -596,7 +630,9 @@ class MuseProvider(BaseProvider):
                 got_any = True
                 yield delta
             elif got_any:
-                needed = 2.0 if final_flag else quiet
+                # An explicit "complete" ends the turn quickly; anything else
+                # waits the full quiet window.
+                needed = min(quiet, FINAL_SETTLE_SECONDS) if final_flag else quiet
                 if time.monotonic() - last_change >= needed:
                     self._spawn_media_watch(ctx, session_id, baseline)
                     return
