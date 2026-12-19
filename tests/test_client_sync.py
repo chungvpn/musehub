@@ -45,6 +45,23 @@ def _body(source: str, name: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# 設定頁的「測試」不能把 MuseHub 登出（v1.4.9）
+# --------------------------------------------------------------------------- #
+
+def test_run_test_button_does_not_treat_upstream_401_as_hub_logout():
+    """某個 Muse 帳號 Cookie 失效時測試會回 401；那是上游的 401，
+    不能觸發 api() 的 sessionExpiry 登出流程，否則在設定頁一按就被踢回登入頁。"""
+    body = _body(_js(), "runTest")
+    assert "/api/bots/${botId}/test" in body
+    assert "sessionExpiry: false" in body
+
+
+def test_api_only_shows_login_on_401_when_session_expiry_is_enabled():
+    js = _js()
+    assert "if (res.status === 401 && sessionExpiry) {" in js
+
+
+# --------------------------------------------------------------------------- #
 # 區網開關：重綁之後一定要重連並補抓
 # --------------------------------------------------------------------------- #
 
@@ -152,8 +169,8 @@ def test_the_version_and_service_worker_cache_moved_on():
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
     main_py = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
 
-    assert '/static/app.js?v=1.4.8' in html
-    assert '/static/styles.css?v=1.4.8' in html
-    assert "musehub-v17" in sw
+    assert '/static/app.js?v=1.4.9' in html
+    assert '/static/styles.css?v=1.4.9' in html
+    assert "musehub-v20" in sw
     assert "?v=1.4.3" not in html and "?v=1.4.3" not in sw
-    assert 'VERSION = "1.4.8"' in main_py
+    assert 'VERSION = "1.4.9"' in main_py

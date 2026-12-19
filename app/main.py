@@ -31,7 +31,7 @@ BASE_DIR = Path(__file__).resolve().parent
 # Frozen (.exe) builds keep the front-end under sys._MEIPASS/app/static; both
 # layouts resolve through app/paths.py.
 STATIC_DIR = static_dir()
-VERSION = "1.4.8"
+VERSION = "1.4.9"
 
 
 def _client_ip(request: Request) -> str:
@@ -160,6 +160,7 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
         secret: str | None = Field(default=None, max_length=60000)
         enabled: bool = True
         muse_session_mode: str = "per_room"
+        account_label: str = Field(default="", max_length=160)
 
     class BotPatch(BaseModel):
         name: str | None = Field(default=None, min_length=1, max_length=40)
@@ -171,6 +172,7 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
         secret: str | None = Field(default=None, max_length=60000)
         enabled: bool | None = None
         muse_session_mode: str | None = None
+        account_label: str | None = Field(default=None, max_length=160)
 
     class RoomIn(BaseModel):
         kind: str = "group"
@@ -391,6 +393,7 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
             kind=body.kind, model=body.model.strip(), base_url=body.base_url.strip(),
             system_prompt=body.system_prompt, secret_enc=security.encrypt(secret),
             enabled=body.enabled, muse_session_mode=body.muse_session_mode,
+            account_label=body.account_label.strip(),
             status="unconfigured" if not secret else "unknown",
             status_detail="尚未測試" if secret else "尚未設定")
         bus.publish("bot.updated", {"bot": bot})
@@ -405,9 +408,11 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
             raise HTTPException(status_code=404, detail="找不到機器人")
         fields: dict = {}
         for key in ("name", "emoji", "color", "model", "base_url", "system_prompt",
-                    "enabled", "muse_session_mode"):
+                    "enabled", "muse_session_mode", "account_label"):
             value = getattr(body, key)
             if value is not None:
+                if key == "account_label":
+                    value = value.strip()
                 fields[key] = value
         if body.secret is not None:
             secret = body.secret.strip()
@@ -495,9 +500,13 @@ def create_app(settings: Settings | None = None, *, desktop=None) -> FastAPI:
             raise HTTPException(status_code=400,
                                 detail="登入流程與這個機器人不符，請重新開始。")
         header = result["header"]
-        bot = db.update_bot(
-            bot_id, secret_enc=security.encrypt(header), status="unknown",
+        updates: dict = dict(
+            secret_enc=security.encrypt(header), status="unknown",
             status_detail="已透過 Email 登入取得 Cookie，尚未測試")
+        identifier = str(result.get("identifier") or "").strip()
+        if identifier:
+            updates["account_label"] = identifier[:160]
+        bot = db.update_bot(bot_id, **updates)
         await registry.drop(bot_id)
         if bot:
             bus.publish("bot.updated", {"bot": bot})

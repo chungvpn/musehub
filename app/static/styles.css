@@ -351,6 +351,10 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); box-sha
 .bot-card .bot-main { flex: 1; min-width: 0; }
 .bot-card .bot-name { font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .bot-card .bot-sub { color: var(--text-dim); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-card .bot-account {
+  color: var(--text); font-size: 13px; margin-top: 2px; line-height: 1.35;
+  white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+}
 .chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); color: var(--text-dim); }
 .chip.muse { color: #b9aaff; border-color: rgba(124,108,255,.4); }
 .chip.openai { color: #7fd0ff; border-color: rgba(79,176,255,.4); }
@@ -476,6 +480,10 @@ textarea.secret { min-height: 96px; font-family: ui-monospace, SFMono-Regular, M
 .muse-login-row .btn { flex: 0 0 auto; }
 .muse-login-label { font-size: 13px; color: var(--text-dim); flex: 1 1 100%; }
 .muse-login .form-note.bad { color: var(--danger); }
+.muse-login .muse-login-bound {
+  color: var(--text); font-weight: 600; white-space: normal;
+  overflow-wrap: anywhere; word-break: break-word;
+}
 
 /* ---------- 定時討論 ---------- */
 .chat-head-actions .icon-btn { position: relative; }

@@ -479,6 +479,7 @@ async def test_verify_with_code_returns_cookie_header():
 
     assert (CODE, None, "123456") in page.fills
     assert result["header"] == "hatch_sess=sess-abc; hatch_gw=gw-1; datr=d-42"
+    assert result["identifier"] == "someone@example.com"
     assert "hatch_sess" in result["cookies"]
     assert context.closed is True
     assert manager.active_count() == 0

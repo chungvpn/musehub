@@ -21,6 +21,8 @@ password-protected, cookies and API keys encrypted at rest in a single SQLite fi
   不會再停在半句
 - **圖片與檔案**：📎 上傳、貼上剪貼簿圖片、氣泡內看圖／播影片、下載附件；
   AI 產生的圖片／影片也會自動存回 MuseHub 顯示
+- **槽位帳號一看就懂**：設定頁的機器人卡片顯示登入用的 Email／帳號（`📧 …`），
+  Email 自動登入成功後自動記住，也能在編輯視窗手動補填或修改
 - 桌機雙欄配置、深／淺色自動切換
 - 後台管理 10 個 Muse 帳號名額 ＋任意數量 API 機器人，每個都有「測試連線」
 - 登入密碼保護（**預設不設**，要保護時在「設定 → 🔑 登入密碼」設定）；Cookie／API Key 加密儲存在伺服器
@@ -362,6 +364,7 @@ Cookie → POST muse.ai/api/auth/check   → access_token
 | 「VM 暫時無法連上 / HTTP 502」 | Muse 的 VM 在休眠或重啟；系統會自動喚醒重試，稍後再試 |
 | 回覆錯誤出現 `Failed to WS_SEND, curl: (55) Connection reset by peer` | 1.3.2 之前的版本會把這個原始錯誤直接顯示，而且壞掉的通道會被一直重用，該帳號之後每一則都失敗。1.3.2 起通道斷線會自動重建並重試一次（送出階段失敗可直接重送；讀取階段只有 GET／冪等請求重試），並以繁體中文說明；通道最多重用 200 秒 |
 | 排程一觸發，定時討論的清單就自己跳出來擋住畫面 | 1.4.7 之前的版本：彈窗關掉只是收起來、內容還留在頁面上，排程每次在背景跑（`schedules.changed`）就把它當成「還開著」而重新打開。1.4.7 起只有你按 ⏰ 才會開，關掉時內容也一起清掉 |
+| 設定頁按「測試」之後被踢回登入頁 | 1.4.8 之前：測試 API 遇到該 Muse 帳號 Cookie 失效回 401 時，前端把它當成 MuseHub 自己的登入過期而登出。1.4.9 起「測試」不觸發登入過期處理，留在設定頁顯示短錯誤；PWA 快取也換新（`musehub-v20`） |
 | 回覆講到一半就斷掉（例如停在「結論：」或「我」），Muse 網頁上其實還在寫 | 1.4.7 之前：Muse 用 `status="streaming"` 標示「還在寫」，舊版把任何非空白的 status 都當成「已完成」，回覆只要安靜 2 秒就收手，長回覆就被截在半句。1.4.8 起只有 `status` 真的是 `complete`（或 `true`）才算完成、2 秒就收；還在寫的會等安靜 30 秒（`MUSE_QUIET_SECONDS`），而且一次讀 50 則事件，長回覆中間的工具／進度事件不會把回覆擠出窗外。升級後舊 `.env` 若還寫著 `MUSE_QUIET_SECONDS=6`，請刪掉那一行（或改成 30）；用 `bash deploy.sh` 升級會自動幫你改 |
 | 回覆很久沒出現 | 先看 `/healthz`；再看 `docker compose logs`。若帳號方案有限制，Muse 網頁上通常看得到該對話仍在執行 |
 | 一則卡在「思考中」、之後的訊息也都沒人回 | 1.3.1 起每次回覆都有硬上限（`HUB_REPLY_WATCHDOG`，預設約 5 分鐘）：卡住的那則會被標成「回覆逾時」，後面的訊息照常回。若整頁停住，重新載入即可；日誌會有一行 `reply watchdog fired` 或 `reply failed` 標明聊天室與訊息 |
@@ -414,6 +417,9 @@ Email 自動登入（以假 Playwright 驗證兩階段、驗證碼／密碼、�
 長回覆不被截斷（`status="streaming"` 不算完成、中途停頓要等滿 `MUSE_QUIET_SECONDS` 才收、
 `status="complete"` 仍然很快結束、50 則事件的視窗不會把回覆擠掉、預設安靜窗 30 秒，
 1.4.8 回歸測試）、
+槽位帳號標籤（舊資料庫自動補 `account_label` 欄位、CRUD 與 160 字上限、
+Email 登入成功自動寫入並推播 `bot.updated`、卡片與編輯視窗顯示、
+按「測試」不觸發登入過期，1.4.9 回歸測試）、
 以及啟動 uvicorn 的即時伺服器煙霧測試。
 桌面版另有：區網 HTTP 下 session cookie 不加 `Secure`（https 時加、`HUB_COOKIE_SECURE`
 可強制）、`sys.frozen` 時 `app/static` 與 `data/` 的路徑解析、零設定 `.env` 產生、

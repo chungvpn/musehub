@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS bots (
     enabled INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'unconfigured',
     status_detail TEXT NOT NULL DEFAULT '',
+    account_label TEXT NOT NULL DEFAULT '',
     last_checked_at TEXT,
     node_id TEXT NOT NULL,
     vm_id TEXT NOT NULL DEFAULT '',
@@ -171,6 +172,12 @@ class Database:
         for column in ("window_start_hhmm", "window_end_hhmm", "start_date", "end_date"):
             if column not in cols:
                 self._conn.execute(f"ALTER TABLE scheduled_tasks ADD COLUMN {column} TEXT")
+        # 1.4.9：記住每個 Muse 槽位登入用的 Email／帳號，方便辨識是哪個帳號
+        # （純顯示用，不是密鑰）。舊資料庫沒有這個欄位就補上，預設空字串。
+        bot_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(bots)")}
+        if "account_label" not in bot_cols:
+            self._conn.execute(
+                "ALTER TABLE bots ADD COLUMN account_label TEXT NOT NULL DEFAULT ''")
         # Indexes for the attachment table are cheap and idempotent.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_attachments_kind"
                            " ON attachments(kind)")
@@ -238,23 +245,26 @@ class Database:
                    kind: str = "muse", model: str = "", base_url: str = "",
                    system_prompt: str = "", secret_enc: str = "",
                    enabled: bool = True, status: str = "unconfigured",
-                   status_detail: str = "尚未設定", muse_session_mode: str = "per_room") -> dict:
+                   status_detail: str = "尚未設定", muse_session_mode: str = "per_room",
+                   account_label: str = "") -> dict:
         bot_id = uuid.uuid4().hex
         sort_row = self._one("SELECT COALESCE(MAX(sort), -1) + 1 AS n FROM bots")
         self._write(
             "INSERT INTO bots (id, name, emoji, color, kind, model, base_url, system_prompt,"
-            " secret_enc, enabled, status, status_detail, node_id, muse_session_mode, sort, created_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " secret_enc, enabled, status, status_detail, account_label, node_id,"
+            " muse_session_mode, sort, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (bot_id, name, emoji, color, kind, model, base_url, system_prompt, secret_enc,
-             1 if enabled else 0, status, status_detail, uuid.uuid4().hex[:16],
-             muse_session_mode, sort_row["n"] if sort_row else 0, now_iso()),
+             1 if enabled else 0, status, status_detail, account_label or "",
+             uuid.uuid4().hex[:16], muse_session_mode,
+             sort_row["n"] if sort_row else 0, now_iso()),
         )
         return self.get_bot(bot_id)  # type: ignore[return-value]
 
     def update_bot(self, bot_id: str, **fields) -> dict | None:
         allowed = {"name", "emoji", "color", "kind", "model", "base_url", "system_prompt",
                    "enabled", "status", "status_detail", "secret_enc", "last_checked_at",
-                   "vm_id", "muse_session_mode"}
+                   "vm_id", "muse_session_mode", "account_label"}
         sets, args = [], []
         for key, value in fields.items():
             if key not in allowed:

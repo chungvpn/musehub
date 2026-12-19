@@ -707,6 +707,7 @@ class BrowserLoginManager:
             return {
                 "header": header,
                 "bot_id": session.bot_id,
+                "identifier": session.identifier,
                 "cookies": names,
                 "cookie_details": [{"name": c.get("name"), "domain": c.get("domain")}
                                    for c in cookies if str(c.get("name") or "") in names],

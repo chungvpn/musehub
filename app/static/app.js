@@ -1114,6 +1114,7 @@
         STATUS_LABEL[b.status] || b.status || '未測試'));
       if (!b.enabled) nameRow.appendChild(el('span', 'chip', '已停用'));
       main.appendChild(nameRow);
+      if (b.account_label) main.appendChild(el('div', 'bot-account', `📧 ${b.account_label}`));
       const bits = [];
       if (b.kind === 'muse') bits.push(b.vm_id ? `VM ${b.vm_id}` : (b.has_secret ? 'Cookie 已儲存' : '尚未貼上 Cookie'));
       if (b.kind === 'openai' || b.kind === 'gemini') bits.push(b.model || '未指定模型');
@@ -1137,7 +1138,7 @@
   async function runTest(botId, btn) {
     if (btn) { btn.disabled = true; btn.textContent = '測試中…'; }
     try {
-      const data = await api(`/api/bots/${botId}/test`, { method: 'POST', silent: true });
+      const data = await api(`/api/bots/${botId}/test`, { method: 'POST', silent: true, sessionExpiry: false });
       toast(data.result.detail || '連線成功', 4000);
     } catch (err) {
       toast(err.message || '連線失敗', 5000);
@@ -1178,6 +1179,12 @@
 
     const loginField = museLoginSection(b, isNew);
     form.appendChild(loginField);
+
+    const accountField = field('登入帳號 / Email 備註（選填）', inputEl('account-label-input', b.account_label || '', {
+      maxlength: 160, autocomplete: 'off', placeholder: '例如這個槽位用的 Muse Email，方便辨識',
+    }));
+    accountField.appendChild(el('p', 'form-note', '只用來顯示與辨識，不會當成密碼或 Cookie；手動貼 Cookie 的舊槽位也可以補填或修改。'));
+    form.appendChild(accountField);
 
     const secretField = el('label', 'field');
     const secretLabel = el('span', '', '');
@@ -1270,6 +1277,7 @@
         model: modelInput.value.trim(), base_url: urlInput.value.trim(),
         system_prompt: promptInput.value, enabled: enabledCb.checked,
         muse_session_mode: sessionSel.value,
+        account_label: accountInput.value.trim(),
       };
       const secret = secretArea.value;
       if (!payload.name) return toast('請填名稱');
@@ -1305,6 +1313,7 @@
     const urlInput = modal.querySelector('.url-input');
     const promptInput = modal.querySelector('.prompt-input');
     const enabledInput = modal.querySelector('.enabled-input');
+    const accountInput = modal.querySelector('.account-label-input');
     setTimeout(() => nameInput.focus(), 30);
   }
 
@@ -1327,9 +1336,12 @@
     }
     box.appendChild(el('p', 'form-note',
       '輸入這個槽位要用的 Muse 帳號 Email 或手機號碼，伺服器會用獨立的無頭瀏覽器登入，把驗證碼或密碼送給 muse.ai，成功後自動儲存 Cookie，不必自己開 F12。'));
+    if (bot.account_label) {
+      box.appendChild(el('p', 'form-note muse-login-bound', `目前綁定帳號：${bot.account_label}`));
+    }
 
     const step1 = el('div', 'muse-login-row');
-    const idInput = inputEl('muse-id-input', '', {
+    const idInput = inputEl('muse-id-input', bot.account_label || '', {
       placeholder: 'muse.ai 的 Email 或手機號碼', autocomplete: 'off', inputmode: 'email',
     });
     const startBtn = el('button', 'btn small', '寄送驗證碼 / 下一步');
